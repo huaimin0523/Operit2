@@ -117,6 +117,8 @@ pub struct EnhancedAISharedState {
     pub last_provider_model: Option<String>,
     pub last_turn_model_identity: Option<TurnModelIdentity>,
     pub last_turn_context_window: Option<i64>,
+    pub last_request_api_window: Option<i64>,
+    pub last_request_raw_est: Option<i64>,
     pub pendingRouteChange: Option<RouteChangeIntent>,
     /// Prepared history is reusable only after the application commits its source messages.
     pub conversation_contexts: ConversationContextCache,
@@ -181,6 +183,8 @@ impl EnhancedAISharedState {
         self.last_reply_content = None;
         self.turn_token_usage = TurnTokenUsage::default();
         self.last_turn_context_window = None;
+        self.last_request_api_window = None;
+        self.last_request_raw_est = None;
     }
 
     /// Updates model identity between requests without resetting the turn's token totals.
@@ -965,6 +969,53 @@ impl EnhancedAIService {
         self.request_window_breakdown_flow.set_value(breakdown);
         self.request_window_estimate_flow
             .set_value(Some(windowSize));
+    }
+
+    fn scale_context_breakdown(
+        breakdown: ContextWindowBreakdown,
+        target_total: i64,
+    ) -> ContextWindowBreakdown {
+        let old_total = breakdown.systemPromptTokens
+            + breakdown.toolTokens
+            + breakdown.fileTokens
+            + breakdown.toolResultTokens
+            + breakdown.conversationTokens;
+        if old_total <= 0 || target_total <= 0 {
+            return breakdown;
+        }
+        let s = |v: i64| -> i64 {
+            if v <= 0 {
+                0
+            } else {
+                ((v as i128 * target_total as i128) / old_total as i128) as i64
+            }
+        };
+        let sys = s(breakdown.systemPromptTokens);
+        let tool = s(breakdown.toolTokens);
+        let file = s(breakdown.fileTokens);
+        let tr = s(breakdown.toolResultTokens);
+        let conv = (target_total - sys - tool - file - tr).max(0);
+        ContextWindowBreakdown {
+            systemPromptTokens: sys,
+            toolTokens: tool,
+            fileTokens: file,
+            toolResultTokens: tr,
+            conversationTokens: conv,
+        }
+    }
+
+    fn record_and_publish_api_window(&mut self, api_window: i64) {
+        if api_window <= 0 {
+            return;
+        }
+        let scaled_breakdown = {
+            let mut shared = self.shared_state();
+            shared.last_request_api_window = Some(api_window);
+            shared
+                .request_window_breakdown
+                .map(|bd| Self::scale_context_breakdown(bd, api_window))
+        };
+        self.publishRequestWindowEstimateWithBreakdown(api_window, scaled_breakdown);
     }
 
     pub async fn estimatePreparedRequestWindow(
@@ -2163,6 +2214,7 @@ impl EnhancedAIService {
                 true,
             )
             .await?;
+        self.shared_state().last_request_raw_est = Some(requestWindowSize);
         if !self.isExecutionContextActive(&execContext) {
             self.unregisterExecutionContext(&execContext);
             return Ok(());
@@ -2362,6 +2414,12 @@ impl EnhancedAIService {
         lifecycle.push(SendMessageLifecycleStage::PersistTokenUsage);
         let (inputTokens, cachedInputTokens, outputTokens) =
             (tokens.input, tokens.cached_input, tokens.output);
+        self.record_and_publish_api_window(
+            inputTokens
+                .max(0)
+                .saturating_add(cachedInputTokens.max(0))
+                .saturating_add(outputTokens.max(0)),
+        );
         AppLogger::i(
             TAG,
             &format!(
@@ -2467,16 +2525,23 @@ impl EnhancedAIService {
             || execContext.roundManager.getCurrentRoundContent(),
         );
         let contextWindowStart = runtimeSupport.messageTimingNow();
+        let api_window = self.shared_state().last_request_api_window.filter(|&w| w > 0);
         let completedContextWindow = match self.estimatePreparedRequestWindowWithBreakdown(
             runtime.aiService.clone(),
             &execContext.conversationHistory,
             &preparedRequest.availableTools,
             false,
         ).await {
-            Ok((windowSize, breakdown)) => Some((windowSize, breakdown)),
+            Ok((windowSize, breakdown)) => {
+                if let Some(api_win) = api_window {
+                    Some((api_win, breakdown.map(|bd| Self::scale_context_breakdown(bd, api_win))))
+                } else {
+                    Some((windowSize, breakdown))
+                }
+            }
             Err(error) => {
                 AppLogger::w(TAG, &format!("Completed request window estimate failed: {error}"));
-                None
+                api_window.map(|w| (w, None))
             }
         };
         // Cancellation while the estimator was awaiting must not publish a
@@ -2687,14 +2752,27 @@ impl EnhancedAIService {
             context.workspacePath.clone(), context.workspaceFolders.clone(), runtime,
         ).await?;
 
-        let currentTokens = self
-            .estimatePreparedRequestWindow(
+        let (rawTokens, rawBreakdown) = self
+            .estimatePreparedRequestWindowWithBreakdown(
                 runtime.aiService.clone(),
                 &currentChatHistory,
                 &availableTools,
-                true,
+                false,
             )
             .await?;
+        let currentTokens = {
+            let mut shared = self.shared_state();
+            let prev_api = shared.last_request_api_window.filter(|&w| w > 0);
+            let prev_raw = shared.last_request_raw_est.filter(|&w| w > 0);
+            shared.last_request_raw_est = Some(rawTokens);
+            match (prev_api, prev_raw) {
+                (Some(a), Some(e)) => a.saturating_add((rawTokens - e).max(0)),
+                (Some(a), None) => a.max(rawTokens),
+                _ => rawTokens,
+            }
+        };
+        let calibratedBreakdown = rawBreakdown.map(|bd| Self::scale_context_breakdown(bd, currentTokens));
+        self.publishRequestWindowEstimateWithBreakdown(currentTokens, calibratedBreakdown);
         if !self.isExecutionContextActive(context) {
             return Ok(false);
         }
@@ -2899,6 +2977,12 @@ impl EnhancedAIService {
 
         let (inputTokens, cachedInputTokens, outputTokens) =
             (tokens.input, tokens.cached_input, tokens.output);
+        self.record_and_publish_api_window(
+            inputTokens
+                .max(0)
+                .saturating_add(cachedInputTokens.max(0))
+                .saturating_add(outputTokens.max(0)),
+        );
         let snapshot = turnUsage.snapshot();
         let (accumulatedInputTokenCount, accumulatedOutputTokenCount, accumulatedCachedInputTokenCount) =
             (snapshot.inputTokens, snapshot.outputTokens, snapshot.cachedInputTokens);
