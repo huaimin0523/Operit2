@@ -1,6 +1,9 @@
 name: Android Flutter Build
 
 on:
+  push:
+    branches:
+      - main
   workflow_dispatch:
 
 permissions:
@@ -157,20 +160,10 @@ jobs:
             $keyPass = "operit2fix"
             & keytool -genkeypair -v -keystore $keystore -storepass $storePass -alias $keyAlias -keypass $keyPass -keyalg RSA -keysize 2048 -validity 3650 -dname "CN=AzureSky,O=OperitTokenFix"
             if ($LASTEXITCODE -ne 0) { throw "keytool failed" }
-            @"
-RELEASE_STORE_FILE=operit2-release.keystore
-RELEASE_STORE_PASSWORD=$storePass
-RELEASE_KEY_ALIAS=$keyAlias
-RELEASE_KEY_PASSWORD=$keyPass
-"@ | Set-Content -Path (Join-Path $secretsDir "android-signing.properties") -Encoding utf8
+            @("RELEASE_STORE_FILE=operit2-release.keystore", "RELEASE_STORE_PASSWORD=$storePass", "RELEASE_KEY_ALIAS=$keyAlias", "RELEASE_KEY_PASSWORD=$keyPass") | Set-Content -Path (Join-Path $secretsDir "android-signing.properties") -Encoding utf8
           } else {
             [System.IO.File]::WriteAllBytes($keystore, [System.Convert]::FromBase64String($env:ANDROID_RELEASE_KEYSTORE_BASE64))
-            @"
-RELEASE_STORE_FILE=operit2-release.keystore
-RELEASE_STORE_PASSWORD=$env:ANDROID_RELEASE_STORE_PASSWORD
-RELEASE_KEY_ALIAS=$env:ANDROID_RELEASE_KEY_ALIAS
-RELEASE_KEY_PASSWORD=$env:ANDROID_RELEASE_KEY_PASSWORD
-"@ | Set-Content -Path (Join-Path $secretsDir "android-signing.properties") -Encoding utf8
+            @("RELEASE_STORE_FILE=operit2-release.keystore", "RELEASE_STORE_PASSWORD=$env:ANDROID_RELEASE_STORE_PASSWORD", "RELEASE_KEY_ALIAS=$env:ANDROID_RELEASE_KEY_ALIAS", "RELEASE_KEY_PASSWORD=$env:ANDROID_RELEASE_KEY_PASSWORD") | Set-Content -Path (Join-Path $secretsDir "android-signing.properties") -Encoding utf8
           }
 
       - name: Cache source-built Android V8
