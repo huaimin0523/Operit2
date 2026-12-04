@@ -3274,15 +3274,50 @@ impl ChatServiceCore {
                         .await
                         {
                             Ok((windowSize, computedBreakdown)) => {
-                                liveWindowSize = windowSize;
+                                let targetWindow = if persistedWindowSize > 0 {
+                                    persistedWindowSize
+                                } else {
+                                    liveWindowSize = windowSize;
+                                    windowSize
+                                };
+                                let finalBreakdown = if persistedWindowSize > 0 && windowSize > 0 {
+                                    computedBreakdown.map(|bd| {
+                                        let old_total = bd.systemPromptTokens
+                                            + bd.toolTokens
+                                            + bd.fileTokens
+                                            + bd.toolResultTokens
+                                            + bd.conversationTokens;
+                                        if old_total <= 0 {
+                                            bd
+                                        } else {
+                                            let s = |v: i64| -> i64 {
+                                                if v <= 0 { 0 } else { ((v as i128 * targetWindow as i128) / old_total as i128) as i64 }
+                                            };
+                                            let sys = s(bd.systemPromptTokens);
+                                            let tool = s(bd.toolTokens);
+                                            let file = s(bd.fileTokens);
+                                            let tr = s(bd.toolResultTokens);
+                                            let conv = (targetWindow - sys - tool - file - tr).max(0);
+                                            operit_model::ContextWindowBreakdown::ContextWindowBreakdown {
+                                                systemPromptTokens: sys,
+                                                toolTokens: tool,
+                                                fileTokens: file,
+                                                toolResultTokens: tr,
+                                                conversationTokens: conv,
+                                            }
+                                        }
+                                    })
+                                } else {
+                                    computedBreakdown
+                                };
                                 if let Some(delegate) = statistics.as_ref() {
                                     delegate.cacheContextBreakdown(
                                         Some(id.clone()),
-                                        windowSize,
-                                        computedBreakdown,
+                                        targetWindow,
+                                        finalBreakdown,
                                     );
                                 }
-                                computedBreakdown
+                                finalBreakdown
                             }
                             Err(error) => {
                                 AppLogger::v_with_level(
