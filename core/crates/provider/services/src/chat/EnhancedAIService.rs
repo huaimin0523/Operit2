@@ -179,12 +179,15 @@ impl EnhancedAISharedState {
 
     /// Publishes the selected model before the background response task starts.
     fn beginTurn(&mut self, config: &ResolvedModelConfig, providerModel: String) {
+        let model_changed = self.last_provider_model.as_deref() != Some(providerModel.as_str());
         self.setRequestModel(config, providerModel);
         self.last_reply_content = None;
         self.turn_token_usage = TurnTokenUsage::default();
         self.last_turn_context_window = None;
-        self.last_request_api_window = None;
-        self.last_request_raw_est = None;
+        if model_changed {
+            self.last_request_api_window = None;
+            self.last_request_raw_est = None;
+        }
     }
 
     /// Updates model identity between requests without resetting the turn's token totals.
@@ -2206,15 +2209,33 @@ impl EnhancedAIService {
             .conversationHistory
             .extend(requestHistory.clone());
         lifecycle.push(SendMessageLifecycleStage::EstimatePreparedRequestWindow);
-        let requestWindowSize = self
-            .estimatePreparedRequestWindow(
+        let (requestWindowSize, requestWindowBreakdown) = self
+            .estimatePreparedRequestWindowWithBreakdown(
                 serviceForFunction.clone(),
                 &requestHistory,
                 &availableTools,
-                true,
+                false,
             )
             .await?;
-        self.shared_state().last_request_raw_est = Some(requestWindowSize);
+        let calibratedPreSend = {
+            let mut shared = self.shared_state();
+            let prev_api = shared.last_request_api_window.filter(|&w| w > 0);
+            let prev_raw = shared.last_request_raw_est.filter(|&w| w > 0);
+            shared.last_request_raw_est = Some(requestWindowSize);
+            match (prev_api, prev_raw) {
+                (Some(a), Some(e)) => Some(if requestWindowSize * 5 < e * 4 {
+                    ((requestWindowSize as i128 * a as i128) / e as i128) as i64
+                } else {
+                    a.saturating_add(requestWindowSize - e).max(0)
+                }),
+                _ => None,
+            }
+        };
+        if let Some(calibratedWindow) = calibratedPreSend {
+            let calibratedBreakdown = requestWindowBreakdown
+                .map(|bd| Self::scale_context_breakdown(bd, calibratedWindow));
+            self.publishRequestWindowEstimateWithBreakdown(calibratedWindow, calibratedBreakdown);
+        }
         if !self.isExecutionContextActive(&execContext) {
             self.unregisterExecutionContext(&execContext);
             return Ok(());
@@ -2533,6 +2554,7 @@ impl EnhancedAIService {
             false,
         ).await {
             Ok((windowSize, breakdown)) => {
+                self.shared_state().last_request_raw_est = Some(windowSize);
                 if let Some(api_win) = api_window {
                     Some((api_win, breakdown.map(|bd| Self::scale_context_breakdown(bd, api_win))))
                 } else {
@@ -2766,7 +2788,13 @@ impl EnhancedAIService {
             let prev_raw = shared.last_request_raw_est.filter(|&w| w > 0);
             shared.last_request_raw_est = Some(rawTokens);
             match (prev_api, prev_raw) {
-                (Some(a), Some(e)) => a.saturating_add((rawTokens - e).max(0)),
+                (Some(a), Some(e)) => {
+                    if rawTokens * 5 < e * 4 {
+                        ((rawTokens as i128 * a as i128) / e as i128) as i64
+                    } else {
+                        a.saturating_add(rawTokens - e).max(0)
+                    }
+                }
                 (Some(a), None) => a.max(rawTokens),
                 _ => rawTokens,
             }
@@ -3579,6 +3607,9 @@ impl EnhancedAIService {
     #[allow(non_snake_case)]
     pub fn resetTokenCounters(&mut self) {
         self.turnTokenUsage().reset();
+        let mut shared = self.shared_state();
+        shared.last_request_api_window = None;
+        shared.last_request_raw_est = None;
     }
 }
 
