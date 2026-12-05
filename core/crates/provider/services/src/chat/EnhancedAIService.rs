@@ -3432,15 +3432,56 @@ impl EnhancedAIService {
         }))
     }
 
+    fn canonicalToolInvocationSignature(
+        tool_match: &operit_util::ChatMarkupRegex::ToolCallMatch,
+    ) -> String {
+        let mut params = std::collections::BTreeMap::new();
+        for (start, end) in operit_util::ChatMarkupRegex::tag_ranges(&tool_match.body, "param") {
+            let raw = &tool_match.body[start..end];
+            let name = operit_util::ChatMarkupRegex::attr_value(raw, "name").unwrap_or_default();
+            let val = raw
+                .split_once('>')
+                .and_then(|(_, tail)| tail.rsplit_once("</").map(|(body, _)| body))
+                .unwrap_or_default()
+                .replace("&quot;", "\"")
+                .replace("&apos;", "'")
+                .replace("&lt;", "<")
+                .replace("&gt;", ">")
+                .replace("&amp;", "&")
+                .trim()
+                .to_string();
+            let normalized_val = serde_json::from_str::<Value>(&val)
+                .map(|v| v.to_string())
+                .unwrap_or(val);
+            params.insert(name, normalized_val);
+        }
+        format!("{}:{:?}", tool_match.name.trim(), params)
+    }
+
     fn enhanceToolDetection(&self, content: &str) -> String {
         if !ChatMarkupRegex::contains_tool_tag(content) {
             return content.to_string();
         }
+        let matches = ChatMarkupRegex::tool_call_matches(content);
+        let has_native_tool_tag = matches
+            .iter()
+            .any(|m| m.tag_name.to_ascii_lowercase().starts_with("tool_"));
+        let mut seen_signatures = std::collections::HashSet::new();
         let mut output = String::new();
         let mut cursor = 0;
-        for tool_match in ChatMarkupRegex::tool_call_matches(content) {
+        for tool_match in matches {
             output.push_str(&content[cursor..tool_match.start]);
             let xml = &content[tool_match.start..tool_match.end];
+            let open_slice = xml.split('>').next().unwrap_or("");
+            let is_proxy_echo = has_native_tool_tag
+                && tool_match.tag_name.eq_ignore_ascii_case("tool")
+                && operit_util::ChatMarkupRegex::attr_value(open_slice, "call_id")
+                    .is_some_and(|id| id.starts_with("part-"));
+            let sig = Self::canonicalToolInvocationSignature(&tool_match);
+            if is_proxy_echo || !seen_signatures.insert(sig) {
+                cursor = tool_match.end;
+                continue;
+            }
             let tagName = ChatMarkupRegex::extract_opening_tag_name(xml);
             if tagName
                 .as_deref()
