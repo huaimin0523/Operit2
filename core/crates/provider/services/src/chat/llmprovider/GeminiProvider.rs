@@ -593,9 +593,12 @@ impl GeminiProvider {
                 thought_signature: None,
             };
         }
-        let mut text_content = sanitized_content.clone();
+        let mut text_content = String::with_capacity(sanitized_content.len());
+        let mut cursor = 0usize;
         let mut function_calls = Vec::new();
         for tool_match in matches {
+            text_content.push_str(&sanitized_content[cursor..tool_match.start]);
+            cursor = tool_match.end;
             let mut args = Map::new();
             for (start, end) in tag_ranges(&tool_match.body, "param") {
                 let raw = &tool_match.body[start..end];
@@ -608,17 +611,18 @@ impl GeminiProvider {
                     .unwrap_or_default()
                     .trim()
                     .to_string();
-                args.insert(param_name, json!(param_value));
+                let value = if tool_match.name == "package_proxy" && param_name == "params" {
+                    serde_json::from_str::<Map<String, Value>>(&param_value)
+                        .map(Value::Object)
+                        .unwrap_or_else(|_| json!(param_value))
+                } else {
+                    json!(param_value)
+                };
+                args.insert(param_name, value);
             }
             function_calls.push(json!({"name": tool_match.name, "args": Value::Object(args)}));
-            text_content = text_content.replace(
-                &format!(
-                    "<{} name=\"{}\">{}</{}>",
-                    tool_match.tag_name, tool_match.name, tool_match.body, tool_match.tag_name
-                ),
-                "",
-            );
         }
+        text_content.push_str(&sanitized_content[cursor..]);
         GeminiFunctionCallPayload {
             text_content: text_content.trim().to_string(),
             function_calls,
@@ -987,6 +991,13 @@ impl GeminiProvider {
             self.apply_usage(json_response.get("usageMetadata"));
             return Ok((String::new(), false));
         };
+        let has_native_function_call = self.enable_tool_call
+            && parts.iter().any(|part| {
+                part.get("functionCall")
+                    .and_then(|fc| fc.get("name"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|name| !name.is_empty())
+            });
         let mut pending_thought_signatures = Vec::new();
         for (index, part) in parts.iter().enumerate() {
             let is_thought = part
@@ -1049,6 +1060,23 @@ impl GeminiProvider {
             }
             if let Some(text) = part.get("text").and_then(Value::as_str) {
                 if !text.is_empty() {
+                    let cleaned_text;
+                    let text = if has_native_function_call && !is_thought && ChatMarkupRegex::contains_tool_tag(text) {
+                        let mut stripped = String::with_capacity(text.len());
+                        let mut cur = 0usize;
+                        for m in ChatMarkupRegex::tool_call_matches(text) {
+                            stripped.push_str(&text[cur..m.start]);
+                            cur = m.end;
+                        }
+                        stripped.push_str(&text[cur..]);
+                        cleaned_text = stripped;
+                        cleaned_text.as_str()
+                    } else {
+                        text
+                    };
+                    if text.is_empty() {
+                        continue;
+                    }
                     has_output = true;
                     if is_thought && !self.isInThinkingMode {
                         content_builder.push_str("<think>");
