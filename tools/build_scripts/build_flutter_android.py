@@ -48,15 +48,18 @@ def ensure_android_signing() -> str:
             raise RuntimeError(f"Android signing property missing from {signing_properties}: {key}")
         local[key] = signing[key]
     write_properties(ANDROID_LOCAL_PROPERTIES, local)
-    certificate = subprocess.run(
-        [
-            require_command("keytool"), "-exportcert", "-keystore", local["RELEASE_STORE_FILE"],
-            "-alias", signing["RELEASE_KEY_ALIAS"], "-storepass:env", "OPERIT_KEYTOOL_STORE_PASSWORD",
-        ],
-        env={**os.environ, "OPERIT_KEYTOOL_STORE_PASSWORD": signing["RELEASE_STORE_PASSWORD"]},
-        check=True,
-        stdout=subprocess.PIPE,
-    ).stdout
+    with TemporaryDirectory(prefix="operit-signing-cert-") as directory:
+        cert_file = Path(directory) / "release.der"
+        subprocess.run(
+            [
+                require_command("keytool"), "-exportcert", "-keystore", local["RELEASE_STORE_FILE"],
+                "-alias", signing["RELEASE_KEY_ALIAS"], "-storepass:env", "OPERIT_KEYTOOL_STORE_PASSWORD",
+                "-file", str(cert_file),
+            ],
+            env={**os.environ, "OPERIT_KEYTOOL_STORE_PASSWORD": signing["RELEASE_STORE_PASSWORD"]},
+            check=True,
+        )
+        certificate = cert_file.read_bytes()
     return hashlib.sha256(certificate).hexdigest()
 
 
@@ -150,11 +153,14 @@ def verify_android_release_signatures(apk_path: Path, expected_signer: str) -> N
             )
             if result.returncode:
                 raise RuntimeError(f"Invalid Android APK signature in {apk.name}: {result.stderr.strip()}")
-            certificates = re.findall(
-                r"^Signer #\d+ certificate SHA-256 digest: ([a-f0-9]{64})$", result.stdout, re.M,
-            )
+            certificates = [
+                digest.lower()
+                for digest in re.findall(
+                    r"Signer #\d+ certificate SHA-256 digest:\s*([A-Fa-f0-9]{64})", result.stdout,
+                )
+            ]
             if certificates != [expected_signer]:
-                raise RuntimeError(f"Android APK signing certificate does not match the configured release key: {apk.name}")
+                raise RuntimeError(f"Android APK signing certificate does not match the configured release key: {apk.name} (expected={expected_signer}, actual={certificates})")
 
 
 # Publishes the APK with the shared full release version in its filename.
