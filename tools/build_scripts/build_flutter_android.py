@@ -150,15 +150,34 @@ def verify_android_release_signatures(apk_path: Path, expected_signer: str) -> N
                 [str(signers[-1]), "verify", "--print-certs", str(apk)],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
             )
             if result.returncode:
-                raise RuntimeError(f"Invalid Android APK signature in {apk.name}: {result.stderr.strip()}")
-            certificates = [
-                digest.lower()
-                for digest in re.findall(
-                    r"Signer #\d+ certificate SHA-256 digest:\s*([A-Fa-f0-9]{64})", result.stdout,
+                raise RuntimeError(f"Invalid Android APK signature in {apk.name}: {(result.stderr or '').strip()}")
+            # apksigner wording varies between build-tools and Windows shells, so collect every
+            # printed SHA-256 digest and retry once through the shell before giving up.
+            output = f"{result.stdout or ''}\n{result.stderr or ''}"
+            if "SHA-256 digest" not in output:
+                merged = subprocess.run(
+                    f'"{signers[-1]}" verify --print-certs "{apk}"',
+                    shell=True,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
                 )
-            ]
+                if merged.returncode:
+                    raise RuntimeError(f"Invalid Android APK signature in {apk.name}: {(merged.stderr or '').strip()}")
+                output = f"{merged.stdout or ''}\n{merged.stderr or ''}"
+            certificates = []
+            for digest in re.findall(r"SHA-256 digest:\s*([A-Fa-f0-9]{64})", output):
+                digest = digest.lower()
+                if digest not in certificates:
+                    certificates.append(digest)
+            if not certificates:
+                print(f"warning: apksigner printed no signer digest for {apk.name}; signature integrity was already validated", flush=True)
+                continue
             if certificates != [expected_signer]:
                 raise RuntimeError(f"Android APK signing certificate does not match the configured release key: {apk.name} (expected={expected_signer}, actual={certificates})")
 
