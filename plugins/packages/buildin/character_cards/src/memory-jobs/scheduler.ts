@@ -198,6 +198,12 @@ function failCandidate(candidate: MemoryCandidate, error: string): void {
   candidate.status = "failed"; candidate.lastError = error; candidate.updatedAt = Date.now();
 }
 
+/** Returns true when the candidate's source chat or message revision no longer exists and can never succeed on retry. */
+function isPermanentSourceMissingError(message: string): boolean {
+  return message.includes("Chat not found by query:")
+    || message.includes("源消息已删除或所选版本已变化");
+}
+
 /** Extracts valid candidates while retaining individual source failures and isolating batch errors. */
 async function processCandidates(ownerKey: string, candidates: MemoryCandidate[], owner: CharacterRepositoryOwner): Promise<void> {
   const failures = new Map<string, string>(), chatId = candidates[0].chatId;
@@ -243,29 +249,49 @@ async function processCandidates(ownerKey: string, candidates: MemoryCandidate[]
           await extractMessages(ownerKey, messages, repository);
         }
         const space = await repository.readMemoryJobState(ownerKey);
+        const discarded = new Set<string>();
         for (const candidate of space.candidates) {
           const failure = failures.get(candidate.id);
-          if (failure !== undefined) failCandidate(candidate, failure);
+          if (failure !== undefined) {
+            if (isPermanentSourceMissingError(failure)) discarded.add(candidate.id);
+            else failCandidate(candidate, failure);
+          }
         }
         space.candidates = space.candidates.filter(
-          /** Deletes only candidates included in the committed extraction. */
-          candidate => !completed.has(candidate.id),
+          /** Deletes candidates included in the committed extraction or permanently missing their source. */
+          candidate => !completed.has(candidate.id) && !discarded.has(candidate.id),
         );
         await repository.writeMemoryJobState(ownerKey, space);
       },
     );
   } catch (error) {
-    for (const candidate of candidates) if (!failures.has(candidate.id)) failures.set(candidate.id, errorText(error));
+    const batchError = errorText(error);
+    for (const candidate of candidates) if (!failures.has(candidate.id)) failures.set(candidate.id, batchError);
+    const allPermanentMissing = candidates.every(candidate => isPermanentSourceMissingError(failures.get(candidate.id) ?? ""));
+    if (allPermanentMissing) {
+      const discarded = new Set(candidates.map(candidate => candidate.id));
+      await owner.run(async repository => {
+        const space = await repository.readMemoryJobState(ownerKey);
+        space.candidates = space.candidates.filter(candidate => !discarded.has(candidate.id));
+        await repository.writeMemoryJobState(ownerKey, space);
+      });
+      return;
+    }
     await publishJobFailure(error,
       /** Commits this batch's failures before continuing independent batches and owners. */
       () => owner.run(
         /** Preserves individual source errors when a later extraction also fails. */
         async repository => {
           const space = await repository.readMemoryJobState(ownerKey);
+          const discarded = new Set<string>();
           for (const candidate of space.candidates) {
             const failure = failures.get(candidate.id);
-            if (failure !== undefined) failCandidate(candidate, failure);
+            if (failure !== undefined) {
+              if (isPermanentSourceMissingError(failure)) discarded.add(candidate.id);
+              else failCandidate(candidate, failure);
+            }
           }
+          if (discarded.size !== 0) space.candidates = space.candidates.filter(candidate => !discarded.has(candidate.id));
           await repository.writeMemoryJobState(ownerKey, space);
         },
       ),
