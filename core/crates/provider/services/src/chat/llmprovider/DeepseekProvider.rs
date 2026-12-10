@@ -425,7 +425,7 @@ impl DeepseekProvider {
                     operit_util::AppLogger::VERBOSE_LEVEL_3,
                 );
                 provider.finishActiveParent(activeParentGeneration, TokenCounts {
-                    input: (parent.input_token_count() - parent.cached_input_token_count()).max(0),
+                    input: parent.input_token_count(),
                     cached_input: parent.cached_input_token_count(),
                     output: parent.output_token_count(),
                 });

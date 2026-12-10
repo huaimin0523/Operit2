@@ -31,6 +31,7 @@ pub struct TurnTokenUsage(Arc<Mutex<TurnTokenUsageState>>);
 struct TurnTokenUsageState {
     snapshot: TurnTokenSnapshot,
     lastRequestTokens: Option<(i64, i64)>,
+    lastRequestApiWindow: Option<i64>,
     request: Option<Arc<RequestTokenUsage>>,
 }
 
@@ -124,6 +125,7 @@ impl TurnTokenUsage {
         let mut state = self.0.lock().expect("turn token usage mutex poisoned");
         state.snapshot = TurnTokenSnapshot::default();
         state.lastRequestTokens = None;
+        state.lastRequestApiWindow = None;
     }
 
     /// Returns the latest settled physical request's input and output counters.
@@ -132,6 +134,14 @@ impl TurnTokenUsage {
             .lock()
             .expect("turn token usage mutex poisoned")
             .lastRequestTokens
+    }
+
+    /// Returns the provider-normalized single-request window (total input + output).
+    pub(super) fn lastRequestApiWindow(&self) -> Option<i64> {
+        self.0
+            .lock()
+            .expect("turn token usage mutex poisoned")
+            .lastRequestApiWindow
     }
 
     /// Registers a request while its provider handle is locked and its execution is active.
@@ -160,6 +170,7 @@ impl TurnTokenUsage {
         });
         let mut state = self.0.lock().expect("turn token usage mutex poisoned");
         state.lastRequestTokens = None;
+        state.lastRequestApiWindow = None;
         state.request = Some(request.clone());
         request
     }
@@ -297,12 +308,33 @@ impl TurnTokenUsage {
         let providerModel = service.provider_model();
         let reportedUsage = service.reported_token_usage();
         drop(service);
+        let apiWindow = reportedUsage.as_ref().and_then(|usage| {
+            let totalInput = usage.totalInputTokens.filter(|&v| v > 0)?;
+            let reportedAttempts = match (usage.attemptCount, usage.unreportedAttemptCount) {
+                (Some(attempts), Some(unreported)) => {
+                    i64::from(attempts.saturating_sub(unreported)).max(1)
+                }
+                _ => 1,
+            };
+            let singleInput = if reportedAttempts > 1 {
+                totalInput / reportedAttempts
+            } else {
+                totalInput
+            };
+            let singleOutput = if reportedAttempts > 1 {
+                tokens.output.max(0)
+            } else {
+                usage.outputTokens.unwrap_or(tokens.output).max(0)
+            };
+            Some(singleInput.saturating_add(singleOutput))
+        });
         {
             let mut state = self.0.lock().expect("turn token usage mutex poisoned");
             state.snapshot.inputTokens += tokens.input;
             state.snapshot.outputTokens += tokens.output;
             state.snapshot.cachedInputTokens += tokens.cached_input;
             state.lastRequestTokens = Some((tokens.input, tokens.output));
+            state.lastRequestApiWindow = apiWindow;
         }
         if let Err(error) = record(&providerModel, &tokens, &extended, reportedUsage.as_ref()) {
             AppLogger::w(

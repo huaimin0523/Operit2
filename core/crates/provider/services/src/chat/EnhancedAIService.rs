@@ -2435,12 +2435,9 @@ impl EnhancedAIService {
         lifecycle.push(SendMessageLifecycleStage::PersistTokenUsage);
         let (inputTokens, cachedInputTokens, outputTokens) =
             (tokens.input, tokens.cached_input, tokens.output);
-        self.record_and_publish_api_window(
-            inputTokens
-                .max(0)
-                .saturating_add(cachedInputTokens.max(0))
-                .saturating_add(outputTokens.max(0)),
-        );
+        if let Some(apiWindow) = turnUsage.lastRequestApiWindow() {
+            self.record_and_publish_api_window(apiWindow);
+        }
         AppLogger::i(
             TAG,
             &format!(
@@ -3005,12 +3002,9 @@ impl EnhancedAIService {
 
         let (inputTokens, cachedInputTokens, outputTokens) =
             (tokens.input, tokens.cached_input, tokens.output);
-        self.record_and_publish_api_window(
-            inputTokens
-                .max(0)
-                .saturating_add(cachedInputTokens.max(0))
-                .saturating_add(outputTokens.max(0)),
-        );
+        if let Some(apiWindow) = turnUsage.lastRequestApiWindow() {
+            self.record_and_publish_api_window(apiWindow);
+        }
         let snapshot = turnUsage.snapshot();
         let (accumulatedInputTokenCount, accumulatedOutputTokenCount, accumulatedCachedInputTokenCount) =
             (snapshot.inputTokens, snapshot.outputTokens, snapshot.cachedInputTokens);
