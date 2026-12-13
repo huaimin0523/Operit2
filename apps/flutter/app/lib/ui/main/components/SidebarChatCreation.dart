@@ -3,9 +3,10 @@
 import '../../../core/proxy/generated/CoreProxyClients.g.dart';
 import '../../../core/proxy/generated/CoreProxyModels.g.dart' as core_proxy;
 import '../../../data/preferences/UserPreferencesManager.dart';
+import 'ChatHistoryTree.dart';
 
-/// Inherits only the selected chat's workspace while the native tab is selected.
-Future<String?> sidebarNewChatWorkspaceId({
+/// Inherits the selected native chat's workspace and visible root group.
+Future<({String? workspaceId, String? groupName})> sidebarNewChatLocation({
   required GeneratedCoreProxyClients clients,
   required List<core_proxy.ChatHistoryListItem> histories,
   required String? currentChatId,
@@ -13,23 +14,59 @@ Future<String?> sidebarNewChatWorkspaceId({
   final tabId = await UserPreferencesManager(
     clients: clients,
   ).loadChatSidebarTab();
-  if (tabId != UserPreferencesManager.CHAT_SIDEBAR_WORKSPACE_TAB) return null;
-  for (final history in histories) {
-    if (history.id == currentChatId) return history.workspaceId;
+  if (tabId != UserPreferencesManager.CHAT_SIDEBAR_WORKSPACE_TAB) {
+    return (workspaceId: null, groupName: null);
   }
-  return null;
+  for (final history in histories) {
+    if (history.id != currentChatId) continue;
+    final tree = ChatHistoryTree([
+      for (final chat in histories)
+        if (chat.workspaceId == history.workspaceId) chat,
+    ]);
+    final branch = tree.matching((chat) => chat.id == currentChatId);
+    final root = tree.roots.singleWhere((chat) => branch.contains(chat.id));
+    final group = root.group?.trim();
+    return (
+      workspaceId: history.workspaceId,
+      groupName: group == null || group.isEmpty ? null : group,
+    );
+  }
+  return (workspaceId: null, groupName: null);
 }
 
-/// Selects the current empty chat or the most recently updated empty candidate.
+/// Assigns the native group before opening the new conversation.
+Future<String> createSidebarConversation({
+  required GeneratedCoreProxyClients clients,
+  required String? workspaceId,
+  required String? groupName,
+}) async {
+  final core = clients.chatRuntimeHolderMain;
+  final id = await core.createNewChat(
+    setAsCurrentChat: groupName == null,
+    sourceChatId: null,
+    parentChatId: null,
+    workspaceId: workspaceId,
+    input: null,
+  );
+  if (groupName != null) {
+    await core.updateChatGroups(chatIds: [id], groupName: groupName);
+    await core.switchChat(chatId: id);
+  }
+  return id;
+}
+
+/// Selects the latest untitled, empty draft for startup navigation.
 core_proxy.ChatHistoryListItem? pickReusableEmptyChat({
   required Iterable<core_proxy.ChatHistoryListItem> histories,
-  String? currentChatId,
 }) {
   core_proxy.ChatHistoryListItem? target;
   var targetUpdatedAt = -1;
   for (final history in histories) {
-    if (history.messageCount != 0) continue;
-    if (history.id == currentChatId) return history;
+    final title = history.title.trim();
+    if (history.messageCount != 0 ||
+        (title.isNotEmpty && title != 'New Chat')) {
+      continue;
+    }
     final updatedAt = int.tryParse(history.updatedAt) ?? 0;
     if (updatedAt > targetUpdatedAt) {
       targetUpdatedAt = updatedAt;
@@ -37,30 +74,4 @@ core_proxy.ChatHistoryListItem? pickReusableEmptyChat({
     }
   }
   return target;
-}
-
-/// Restricts new-chat reuse to the requested workspace; null selects unbound chats.
-String? pickReusableEmptyChatId({
-  required List<core_proxy.ChatHistoryListItem> histories,
-  required String? currentChatId,
-  String? workspaceId,
-}) => pickReusableEmptyChat(
-  histories: histories.where((history) => history.workspaceId == workspaceId),
-  currentChatId: currentChatId,
-)?.id;
-
-/// Loads the conversation list and resolves the reusable empty conversation.
-Future<String?> reusableEmptyChatId({
-  required GeneratedChatRuntimeHolderMainCoreProxy chatRuntimeHolderMain,
-  required String? currentChatId,
-  String? workspaceId,
-}) async {
-  final histories = await chatRuntimeHolderMain
-      .chatHistoryListItemsFlow()
-      .first;
-  return pickReusableEmptyChatId(
-    histories: histories,
-    currentChatId: currentChatId,
-    workspaceId: workspaceId,
-  );
 }

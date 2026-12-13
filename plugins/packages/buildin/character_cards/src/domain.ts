@@ -124,7 +124,7 @@ const characterFields: Fields = {
   advancedCustomPrompt: optional(text), marks: optional(text), chatModelBindingMode: optional(enumeration("FOLLOW_GLOBAL", "FIXED_MODEL")),
   chatModelId: optional(nullable(text)), chatProviderId: optional(nullable(text)), ttsConfigId: optional(nullable(text)), themeConfigId: optional(nullable(text)), memoryBindingMode: optional(enumeration("CHARACTER", "SHARED")),
   sharedMemoryId: optional(nullable(text)), sharedMemoryMounts: optional(array(mount)), toolAccessConfig: optional(toolAccess),
-  createdAt: optional(integer), updatedAt: optional(integer),
+  sortOrder: optional(nonnegativeInteger), createdAt: optional(integer), updatedAt: optional(integer),
 };
 const groupFields: Fields = { name: optional(nonblank), description: optional(text), avatarUri: optional(nullable(text)), themeConfigId: optional(nullable(text)), members: optional(array(member)), createdAt: optional(integer), updatedAt: optional(integer) };
 const tagFields: Fields = { name: optional(nonblank), description: optional(text), promptContent: optional(text), tagType: optional(enumeration("TONE", "CHARACTER", "FUNCTION", "CUSTOM")), createdAt: optional(integer), updatedAt: optional(integer) };
@@ -172,9 +172,11 @@ const validators: Record<DomainOperation, Validator> = {
   "chat.configuration.binding.find": shape({ chatId: required(nonblank) }),
   "chat.configuration.binding.read": shape({ chatId: required(nonblank) }),
   "chat.configuration.binding.write": shape({ chatId: required(nonblank), selection: required(nonblank) }),
+  "chat.configuration.binding.applyActive": shape({ chatId: required(nonblank) }),
   "chat.configuration.binding.delete": shape({ chatId: required(nonblank) }),
   snapshot: empty,
   "character.list": empty,
+  "character.reorder": shape({ ids: required(identifiers) }),
   "character.get": id,
   "character.create": shape({ values: required(shape({ ...characterFields, id: optional(text), name: required(nonblank) })) }),
   "character.update": shape({ id: required(nonblank), changes: required(shape(characterFields, true)) }),
@@ -182,7 +184,7 @@ const validators: Record<DomainOperation, Validator> = {
   "character.setActive": id,
   "character.combine": shape({ id: required(nonblank), promptFunctionType: optional(enumeration("CHAT", "VOICE")), additionalTagIds: optional(identifiers) }),
   "character.export": shape({ id: required(nonblank), format: required(format) }),
-  "character.import": shape({ format: required(format), content: required(nonblank) }),
+  "character.import": shape({ format: required(format), content: required(nonblank), avatarBase64: optional(nonblank) }),
   "character.exportBackup": empty,
   "character.importBackup": contentOnly,
   "group.list": empty,

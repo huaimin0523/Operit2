@@ -75,51 +75,51 @@ async fn address() -> String {
     let temporary = NativeHttpServerHost.bind("127.0.0.1:0").await.unwrap();
     temporary.localAddress().unwrap().to_string()
 }
-async fn pair(
-    transport: PeerTransport,
-) -> (
-    Arc<dyn PeerConnection>,
-    Arc<dyn PeerConnection>,
-    Arc<dyn PeerListener>,
-    String,
-) {
+/// Binds an isolated peer listener for both handshake and message tests.
+async fn listen(host: Arc<HostManager>, transport: PeerTransport) -> Arc<dyn PeerListener> {
+    let endpoint = PeerEndpoint { nodeId: "server".into(), address: "127.0.0.1:0".into() };
+    HostPeerLink::default().listen(host, endpoint, transport).await.unwrap()
+}
+
+/// Connects a client and accepts its matching server endpoint.
+async fn pair(transport: PeerTransport) -> (Arc<dyn PeerConnection>, Arc<dyn PeerConnection>, Arc<dyn PeerListener>, String) {
     let host = host();
-    let server = HostPeerLink::default()
-        .listen(
-            host.clone(),
-            PeerEndpoint {
-                nodeId: "server".into(),
-                address: "127.0.0.1:0".into(),
-            },
-            transport,
-        )
-        .await
-        .unwrap();
+    let server = listen(host.clone(), transport).await;
     let bind = server.localAddress().unwrap();
     assert_ne!(bind.parse::<std::net::SocketAddr>().unwrap().port(), 0);
-    let scheme = if transport == PeerTransport::Http {
-        "http"
-    } else {
-        "ws"
-    };
-    let outgoing = HostPeerLink::default()
-        .connect(
-            host,
-            PeerEndpoint {
-                nodeId: "client".into(),
-                address: String::new(),
-            },
-            PeerEndpoint {
-                nodeId: "server".into(),
-                address: format!("{scheme}://{bind}/link"),
-            },
-            transport,
-        )
-        .await
-        .unwrap();
+    let scheme = if transport == PeerTransport::Http { "http" } else { "ws" };
+    let source = PeerEndpoint { nodeId: "client".into(), address: String::new() };
+    let target = PeerEndpoint { nodeId: "server".into(), address: format!("{scheme}://{bind}/link") };
+    let outgoing = HostPeerLink::default().connect(host, source, target, transport).await.unwrap();
     let incoming = server.accept().await.unwrap().unwrap();
     (outgoing, incoming, server, bind)
 }
+/// An incomplete HTTP upgrade must release its accepted socket without stopping the listener.
+#[tokio::test]
+async fn websocket_incomplete_upgrade_expires_and_disconnects_drain() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = listen(host(), PeerTransport::WebSocket).await;
+    let bind = listener.localAddress().unwrap();
+    let mut idle = tokio::net::TcpStream::connect(&bind).await.unwrap();
+    idle.write_all(b"GET /link HTTP/1.1\r\nHost: localhost\r\n").await.unwrap();
+    for _ in 0..32 {
+        let mut connection = tokio::net::TcpStream::connect(&bind).await.unwrap();
+        connection.write_all(b"GET /link HTTP/1.1\r\n").await.unwrap();
+        connection.shutdown().await.unwrap();
+        let mut received = Vec::new();
+        tokio::select! {
+            _ = Scheduler.waitForHostRuntimeDelay(2000) => panic!("half-closed connection retained"),
+            _ = connection.read_to_end(&mut received) => {}
+        }
+    }
+    let mut response = Vec::new();
+    tokio::select! {
+        _ = Scheduler.waitForHostRuntimeDelay(8000) => panic!("unfinished upgrade retained"),
+        _ = idle.read_to_end(&mut response) => {}
+    }
+    listener.close().await;
+}
+
 async fn exchange(transport: PeerTransport) {
     let (a, b, server, bind) = pair(transport).await;
     assert_eq!(a.transport(), transport);
@@ -308,22 +308,9 @@ async fn automatic_http_listeners_are_independent_and_websocket_shares_resolved_
         nodeId: "server".into(),
         address,
     };
-    let first = link
-        .listen(
-            host.clone(),
-            endpoint("127.0.0.1:0".into()),
-            PeerTransport::Http,
-        )
-        .await
-        .unwrap();
-    let second = link
-        .listen(
-            host.clone(),
-            endpoint("127.0.0.1:0".into()),
-            PeerTransport::Http,
-        )
-        .await
-        .unwrap();
+    let bind = || link.listen(host.clone(), endpoint("127.0.0.1:0".into()), PeerTransport::Http);
+    let first = bind().await.unwrap();
+    let second = bind().await.unwrap();
     let firstAddress = first.localAddress().unwrap();
     assert_ne!(firstAddress, second.localAddress().unwrap());
     let ws = link
@@ -343,3 +330,46 @@ async fn automatic_http_listeners_are_independent_and_websocket_shares_resolved_
 
 #[path = "host_transports/mixed_port.rs"]
 mod mixed_port;
+
+/// A stream-only endpoint interoperates with the full Link in both directions.
+/// Installing an HTTP Host must not make its dedicated TCP listener depend on a scheduler.
+#[tokio::test]
+async fn stream_only_tcp_interoperates_with_full_link_and_enforces_frame_limit() {
+    let stream = StreamHostPeerLink::withMaxMessageBytes(512).unwrap();
+    let full = HostPeerLink::withMaxMessageBytes(4096).unwrap();
+    for streamServer in [true, false] {
+        let serverLink: &dyn PeerLink = if streamServer { &stream } else { &full };
+        let clientLink: &dyn PeerLink = if streamServer { &full } else { &stream };
+        let serverHost = if streamServer {
+            Arc::new(HostManager {
+                tcpHost: Some(Arc::new(operit_host_native_common::NativeTcpHost)),
+                httpServerHost: Some(Arc::new(NativeHttpServerHost)),
+                ..HostManager::default()
+            })
+        } else { host() };
+        let server = serverLink.listen(serverHost, PeerEndpoint {
+            nodeId: "server".into(), address: "127.0.0.1:0".into(),
+        }, PeerTransport::Tcp).await.unwrap();
+        let bind = server.localAddress().unwrap();
+        let client = clientLink.connect(host(), PeerEndpoint {
+            nodeId: "client".into(), address: String::new(),
+        }, PeerEndpoint { nodeId: "server".into(), address: format!("tcp://{bind}") },
+            PeerTransport::Tcp).await.unwrap();
+        let accepted = server.accept().await.unwrap().unwrap();
+        let message = || PeerMessage::Request(CoreLinkRequest::Call(CoreCallRequest::new(
+            "roundtrip", "object", "method", CoreValue::String("hello".into()))));
+        client.send(message()).await.unwrap();
+        assert_eq!(accepted.receive().await.unwrap(), Some(message()));
+        accepted.send(message()).await.unwrap();
+        assert_eq!(client.receive().await.unwrap(), Some(message()));
+        let (limited, unlimited) = if streamServer { (&accepted, &client) } else { (&client, &accepted) };
+        let large = || PeerMessage::Request(CoreLinkRequest::Call(CoreCallRequest::new(
+            "limit", "object", "method", CoreValue::String("x".repeat(1024)))));
+        assert_eq!(limited.send(large()).await.unwrap_err(), MESSAGE_TOO_LARGE_ERROR);
+        unlimited.send(large()).await.unwrap();
+        assert!(limited.receive().await.unwrap_err().starts_with("invalid peer message length:"));
+        client.close().await;
+        accepted.close().await;
+        server.close().await;
+    }
+}

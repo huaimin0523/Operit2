@@ -51,6 +51,7 @@ use operit_vfs::VisualFileSystem::VisualFileSystem;
 use crate::chat::config::SystemPromptConfig::WorkspacePathMapping;
 use operit_tools::runtime_support::{CoreRouteResumeContext, ToolRuntimeSupport};
 use operit_tools::tools::AIToolHandler::AIToolHandler;
+use operit_tools::tools::ToolPermissionSystem::AiPermissionMode;
 use operit_tools::ConversationMarkupManager::{
     ConversationMarkupManager, ToolResult, ENHANCED_EMPTY_RESPONSE_WARNING,
     ENHANCED_PURE_THINKING_ONLY_WARNING,
@@ -59,10 +60,10 @@ use operit_tools::ToolExecutionManager::{
     AITool as RuntimeAITool, RouteChangeIntent, ToolExecutionBatch, ToolExecutionManager,
     ToolInvocation, ToolRuntimeContext,
 };
-use operit_util::stream::RevisableTextStream::{ResponseStreamItem, RevisableTextStream};
-use operit_util::stream::RevisableTextStream::{TextStreamEvent, TextStreamEventType};
+use operit_model::AiResponseStream::{AiResponseEvent, AiResponseState};
+use operit_model::MessagePart::{MessagePart, MessagePartKind};
+use operit_model::MessagePartCodec::MessagePartCodec;
 use operit_util::stream::Stream::Stream;
-use operit_util::stream::TextStreamRevisionTracker::TextStreamRevisionTracker;
 use operit_util::AppLogger::AppLogger;
 use operit_util::ChatMarkupRegex::ChatMarkupRegex;
 use operit_util::ChatUtils::ChatUtils;
@@ -73,7 +74,7 @@ const TAG: &str = "EnhancedAIService";
 /// Carries the finalized result of one tool or warning round to the next model request.
 struct ToolResultContinuation {
     results: Vec<ToolResult>,
-    message: String,
+    parts: Vec<MessagePart>,
 }
 
 /// Describes the next action without retaining a previous round's execution future.
@@ -445,7 +446,6 @@ pub struct MessageExecutionContext {
     pub cancellationToken: Option<MessageCancellationToken>,
     executionCancellation: MessageCancellationToken,
     pub guidanceInbox: Option<ChatGuidanceInbox>,
-    pub streamBuffer: String,
     pub roundManager: ConversationRoundManagerMirror,
     pub isConversationActive: bool,
     pub conversationHistory: Vec<PromptTurn>,
@@ -471,7 +471,6 @@ impl MessageExecutionContext {
             cancellationToken: None,
             executionCancellation: MessageCancellationToken::default(),
             guidanceInbox: None,
-            streamBuffer: String::new(),
             roundManager: ConversationRoundManagerMirror::new(),
             isConversationActive: true,
             conversationHistory,
@@ -514,14 +513,43 @@ impl MessageExecutionContext {
 
 /// Retains the exact tools of the latest actual request. History already lives
 /// in the execution context, so completing the estimate needs no copied prefix.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 struct PreparedRequestWindow {
     historyLength: usize,
     availableTools: Vec<ToolPrompt>,
+    historyCounts: ContextWindowBreakdown,
+    schemaTokens: i64,
 }
 
 impl PreparedRequestWindow {
-    fn completeHistory(&self, history: &mut Vec<PromptTurn>, pendingResponse: impl FnOnce() -> String) {
+    /// Each execution owns one append-only history after the final prompt hooks.
+    fn advance(&mut self, history: &[PromptTurn], tools: Vec<ToolPrompt>) {
+        if self.availableTools.is_empty() != tools.is_empty() {
+            self.historyLength = 0;
+            self.historyCounts = ContextWindowBreakdown::default();
+        }
+        if self.availableTools != tools {
+            self.schemaTokens = schema_tokens(&tools);
+            self.availableTools = tools;
+        }
+        self.appendHistory(history);
+    }
+
+    /// Counts only turns appended since the previous provider request.
+    fn appendHistory(&mut self, history: &[PromptTurn]) {
+        count_history(&mut self.historyCounts, &history[self.historyLength..], !self.availableTools.is_empty());
+        self.historyLength = history.len();
+    }
+
+    /// Includes the current tool declarations exactly once.
+    fn breakdown(&self, size: i64) -> Option<ContextWindowBreakdown> {
+        let mut counts = self.historyCounts;
+        counts.toolTokens += self.schemaTokens;
+        (size > 0 && counts != ContextWindowBreakdown::default()).then_some(counts)
+    }
+
+    /// Appends the final pending response only when it has not been committed.
+    fn completeHistory(&self, history: &mut Vec<PromptTurn>, pendingResponse: impl FnOnce() -> Vec<MessagePart>) {
         // Normal completion has appended this round already. Empty/pure-thinking
         // completion can return earlier; include that response at most once.
         if history.len() == self.historyLength {
@@ -529,12 +557,7 @@ impl PreparedRequestWindow {
             if response.is_empty() {
                 return;
             }
-            history.push(PromptTurn {
-                kind: PromptTurnKind::ASSISTANT,
-                content: response,
-                tool_name: None,
-                metadata: HashMap::new(),
-            });
+            history.push(PromptTurn::from_parts(PromptTurnKind::ASSISTANT, response));
         }
     }
 }
@@ -579,6 +602,7 @@ pub struct SendMessageExecution {
 
 pub struct SendMessageRuntime {
     pub textOnly: bool,
+    pub permissionMode: AiPermissionMode,
     pub chatConfiguration: ChatConfigurationResult,
     pub promptMetadata: BTreeMap<String, String>,
     pub useEnglish: bool,
@@ -637,44 +661,22 @@ pub struct TextStreamEventMirror;
 
 #[derive(Clone, Debug)]
 pub struct ConversationRoundManagerMirror {
-    pub content: String,
+    pub state: AiResponseState,
     pub roundIndex: i32,
 }
 
 impl ConversationRoundManagerMirror {
-    /// Creates an empty mirror for conversation round content.
-    pub fn new() -> Self {
-        Self {
-            content: String::new(),
-            roundIndex: 0,
-        }
-    }
+    /// Creates the single semantic accumulator for a provider round.
+    pub fn new() -> Self { Self { state: AiResponseState::default(), roundIndex: 0 } }
 
-    /// Starts a new mirrored conversation round and clears mirrored content.
-    pub fn startNewRound(&mut self) {
-        self.roundIndex += 1;
-        self.content.clear();
-    }
+    /// Starts a new round without retaining a duplicate text buffer.
+    pub fn startNewRound(&mut self) { self.roundIndex += 1; self.state = AiResponseState::default(); }
 
-    /// Replaces the mirrored content for the current conversation round.
-    pub fn updateContent(&mut self, content: String) {
-        self.content = content;
-    }
+    /// Projects a completed round only for text-based consumers of the service.
+    pub fn getDisplayContent(&self) -> String { MessagePartCodec::assistantMarkup(self.state.parts()) }
 
-    /// Appends text to the mirrored content for the current conversation round.
-    pub fn appendContent(&mut self, content: &str) {
-        self.content.push_str(content);
-    }
-
-    /// Returns the mirrored content formatted for display.
-    pub fn getDisplayContent(&self) -> String {
-        self.content.clone()
-    }
-
-    /// Returns the mirrored content for the current conversation round.
-    pub fn getCurrentRoundContent(&self) -> String {
-        self.content.clone()
-    }
+    /// Returns the current structured history without serialization.
+    pub fn parts(&self) -> Vec<MessagePart> { self.state.parts().to_vec() }
 }
 
 /// Selects explicit send or estimate hooks without invoking the other family's handlers.
@@ -752,6 +754,7 @@ pub struct RuntimeSystemPromptComposer {
     tool_handler: AIToolHandler,
     provider_runtime_context: ProviderRuntimeContext,
     executionContext: Value,
+    permissionMode: AiPermissionMode,
 }
 
 impl SystemPromptComposer for RuntimeSystemPromptComposer {
@@ -766,7 +769,9 @@ impl SystemPromptComposer for RuntimeSystemPromptComposer {
             // Use the same host-owned roots as file tools, not a guessed storage location.
             // Resolve afresh for every request so workspace switches cannot retain stale paths.
             let context = self.tool_handler.getContext();
-            let output_path = if request.workspace_path.as_deref().filter(|p| !p.trim().is_empty()).is_none() {
+            let output_path = if self.permissionMode != AiPermissionMode::Disabled
+                && request.workspace_path.as_deref().filter(|p| !p.trim().is_empty()).is_none()
+            {
                 match (context.runtimeStorageHost.as_ref(), request.chat_id.as_deref()) {
                     (Some(storage), Some(chat)) => operit_store::ChatOutputStore::ChatOutputStore::new(storage.clone()).prepare(chat)?,
                     _ => None,
@@ -845,7 +850,7 @@ impl SystemPromptComposer for RuntimeSystemPromptComposer {
                     workspace_path_mappings,
                     terminal_path_mappings,
                     use_english,
-                    enable_tools: true,
+                    permission_mode: self.permissionMode.clone(),
                     has_image_recognition: request.has_image_recognition,
                     chat_model_has_direct_image: request.chat_model_has_direct_image,
                     has_audio_recognition: request.has_audio_recognition,
@@ -1075,19 +1080,19 @@ impl EnhancedAIService {
         chatId: Option<String>,
         participantId: Option<String>,
         workspacePath: Option<String>,
+        permissionMode: &AiPermissionMode,
         enableThinking: bool,
         stream: bool,
         isSubTask: bool,
     ) -> Result<HashMap<String, Value>, AiServiceError> {
         let context = self.tool_handler.getContext();
-        let outputPath = match (context.runtimeStorageHost.as_ref(), chatId.as_deref()) {
-            (Some(storage), Some(chat)) => operit_store::ChatOutputStore::ChatOutputStore::new(storage.clone())
+        let outputPath = match (permissionMode, context.runtimeStorageHost.as_ref(), chatId.as_deref()) {
+            (AiPermissionMode::Disabled, _, _) => None,
+            (_, Some(storage), Some(chat)) => operit_store::ChatOutputStore::ChatOutputStore::new(storage.clone())
                 .directory(chat).map_err(AiServiceError::RequestFailed)?,
             _ => None,
         };
-        Ok(HashMap::from([
-            ("outputPath".to_string(), json!(outputPath)),
-            ("workspacePath".to_string(), json!(workspacePath)),
+        let mut metadata = HashMap::from([
             ("enableThinking".to_string(), json!(enableThinking)),
             ("stream".to_string(), json!(stream)),
             ("isSubTask".to_string(), json!(isSubTask)),
@@ -1096,7 +1101,12 @@ impl EnhancedAIService {
                 "executionContext".to_string(),
                 json!({ "chatId": chatId, "participantId": participantId }),
             ),
-        ]))
+        ]);
+        if *permissionMode != AiPermissionMode::Disabled {
+            metadata.insert("outputPath".to_string(), json!(outputPath));
+            metadata.insert("workspacePath".to_string(), json!(workspacePath));
+        }
+        Ok(metadata)
     }
 
     /// Reconciles finalized input with the current user turn before counting or sending.
@@ -1146,6 +1156,11 @@ impl EnhancedAIService {
             purpose,
             prompt_hooks: self.provider_runtime_context.prompt_hooks(),
         };
+        let (workspacePath, workspaceFolders) = if runtime.permissionMode == AiPermissionMode::Disabled {
+            (None, Vec::new())
+        } else {
+            (workspacePath, workspaceFolders)
+        };
         let system_prompt_composer = RuntimeSystemPromptComposer {
             tool_handler: self.tool_handler.clone(),
             provider_runtime_context: self.provider_runtime_context.clone(),
@@ -1153,6 +1168,7 @@ impl EnhancedAIService {
                 "chatId": chatId,
                 "participantId": runtime.chatConfiguration.profile.id,
             }),
+            permissionMode: runtime.permissionMode.clone(),
         };
         let toolContext = toolRuntimeContextForConfiguration(
             &runtime.chatConfiguration, chatId.clone(), workspacePath.clone(),
@@ -1227,14 +1243,13 @@ impl EnhancedAIService {
         ).await.map_err(AiServiceError::RequestFailed)?;
         options.textOnly = true;
         let sentAt = currentTimeMillis();
-        let response = self.sendMessageWithConfiguration(options, configuration.clone()).await?;
+        let mut response = self.sendMessageWithConfiguration(options, configuration.clone()).await?;
         let mut firstChunkAt = None;
-        response.chunk_stream().collect(&mut |chunk| {
-            if !chunk.is_empty() { firstChunkAt.get_or_insert_with(currentTimeMillis); }
+        response.collect(&mut |event| {
+            if event.has_model_output() { firstChunkAt.get_or_insert_with(currentTimeMillis); }
         }).await;
         if let Some(error) = response.terminal_failure() { return Err(AiServiceError::RequestFailed(error)); }
-        let parts = operit_model::MessagePartCodec::MessagePartCodec::parseAssistantMarkup(&response.current_render_content())
-            .map_err(AiServiceError::RequestFailed)?;
+        let parts = response.current_parts();
         let text = operit_model::MessagePartCodec::MessagePartCodec::visibleText(&parts).trim().to_string();
         if text.is_empty() || text.len() > 65536 { return Err(AiServiceError::RequestFailed("Scheduled reply is empty or too long".into())); }
         let identity = self.getLastTurnModelIdentity().ok_or_else(|| AiServiceError::RequestFailed("Scheduled reply has no model identity".into()))?;
@@ -1318,6 +1333,7 @@ impl EnhancedAIService {
         let mut metadata = btree_to_value_map(&runtime.promptMetadata);
         metadata.extend(self.buildPromptFinalizeMetadata(
             sendOptions.chatId, sendOptions.executionParticipantId, options.workspacePath.clone(),
+            &runtime.permissionMode,
             true, true, false,
         )?);
         let prompt_hooks = self.provider_runtime_context.prompt_hooks();
@@ -1402,6 +1418,9 @@ impl EnhancedAIService {
         _chatModelIdOverride: Option<String>,
         runtime: &SendMessageRuntime,
     ) -> Vec<ToolPrompt> {
+        if runtime.permissionMode == AiPermissionMode::Disabled {
+            return Vec::new();
+        }
         if !runtime.availableTools.is_empty() {
             return runtime.availableTools.clone();
         }
@@ -1454,7 +1473,7 @@ impl EnhancedAIService {
         workspaceFolders: Vec<String>,
         runtime: &SendMessageRuntime,
     ) -> Result<Vec<ToolPrompt>, AiServiceError> {
-        if runtime.textOnly { return Ok(Vec::new()); }
+        if runtime.textOnly || runtime.permissionMode == AiPermissionMode::Disabled { return Ok(Vec::new()); }
         let tools = self.getAvailableToolsForFunction(
             functionType.clone(), chatId.clone(), Some(promptFunctionType.clone()),
             Some(runtime.chatConfiguration.profile.id.clone()), None, None, runtime,
@@ -1558,6 +1577,7 @@ impl EnhancedAIService {
             chatId.clone(),
             Some(runtime.chatConfiguration.profile.id.clone()),
             workspacePath,
+            &runtime.permissionMode,
             false,
             false,
             false,
@@ -1659,7 +1679,6 @@ impl EnhancedAIService {
 
     pub fn startAssistantResponseRound(&mut self, context: &mut MessageExecutionContext) {
         context.roundManager.startNewRound();
-        context.streamBuffer.clear();
     }
 
     pub fn setInputProcessingState(&mut self, newState: InputProcessingState) {
@@ -1836,9 +1855,13 @@ impl EnhancedAIService {
         let introPrompt = profile.introPrompt.clone();
         let aiName = profile.name.clone();
         let userPreferencesText = profile.userPreferencesText.clone();
+        let permissionMode = self.tool_handler.getToolPermissionSystem()
+            .getAiPermissionMode()
+            .map_err(|error| AiServiceError::RequestFailed(error.to_string()))?;
 
         Ok(SendMessageRuntime {
             textOnly: options.textOnly,
+            permissionMode,
             chatConfiguration: configuration,
             promptMetadata: BTreeMap::new(),
             useEnglish: false,
@@ -1883,10 +1906,7 @@ impl EnhancedAIService {
             "provider response task schedule start",
             operit_util::AppLogger::VERBOSE_LEVEL_5,
         );
-        let responseStream = SharedAiResponseStream::new_ordered(
-            operit_util::stream::HotStream::mutable_shared_stream(usize::MAX),
-            operit_util::stream::HotStream::mutable_shared_stream(usize::MAX),
-        );
+        let responseStream = SharedAiResponseStream::timed();
         let toolRuntimeContext = toolRuntimeContextForConfiguration(
             &runtime.chatConfiguration,
             options.chatId.clone(),
@@ -2135,6 +2155,7 @@ impl EnhancedAIService {
             chatId.clone(),
             participantId.clone(),
             workspacePath.clone(),
+            &runtime.permissionMode,
             enableThinking,
             stream,
             isSubTask,
@@ -2209,14 +2230,11 @@ impl EnhancedAIService {
             .conversationHistory
             .extend(requestHistory.clone());
         lifecycle.push(SendMessageLifecycleStage::EstimatePreparedRequestWindow);
-        let (requestWindowSize, requestWindowBreakdown) = self
-            .estimatePreparedRequestWindowWithBreakdown(
-                serviceForFunction.clone(),
-                &requestHistory,
-                &availableTools,
-                false,
-            )
-            .await?;
+        let requestWindowSize = serviceForFunction.lock().await
+            .calculate_input_tokens(&requestHistory, &availableTools).await?;
+        let mut window = PreparedRequestWindow::default();
+        window.advance(&requestHistory, availableTools);
+        let requestWindowBreakdown = window.breakdown(requestWindowSize);
         let calibratedPreSend = {
             let mut shared = self.shared_state();
             let prev_api = shared.last_request_api_window.filter(|&w| w > 0);
@@ -2236,6 +2254,7 @@ impl EnhancedAIService {
                 .map(|bd| Self::scale_context_breakdown(bd, calibratedWindow));
             self.publishRequestWindowEstimateWithBreakdown(calibratedWindow, calibratedBreakdown);
         }
+        let availableTools = &window.availableTools;
         if !self.isExecutionContextActive(&execContext) {
             self.unregisterExecutionContext(&execContext);
             return Ok(());
@@ -2323,10 +2342,7 @@ impl EnhancedAIService {
                 return Err(error);
             }
         };
-        execContext.preparedRequest = Some(PreparedRequestWindow {
-            historyLength: requestHistory.len(),
-            availableTools,
-        });
+        execContext.preparedRequest = Some(window);
         lifecycle.push(SendMessageLifecycleStage::StartAssistantResponseRound);
         self.startAssistantResponseRound(&mut execContext);
         if !isSubTask { self.shared_state().responseRound = execContext.roundManager.roundIndex; }
@@ -2336,85 +2352,22 @@ impl EnhancedAIService {
         let mut isFirstChunk = true;
         let mut chunkCount = 0;
         let mut lastLogTime = runtimeSupport.messageTimingNow().startedAtMs;
-        let mut responseRevisions = TextStreamRevisionTracker::new("");
         let activeExecutionState = self.shared_state.clone();
-        operit_util::AppLogger::AppLogger::v_with_level(
-            "CoreSend",
-            &format!("provider stream collect enter chatId={}", logChatId),
-            operit_util::AppLogger::VERBOSE_LEVEL_5,
-        );
-        provider_stream
-            .collect_ordered(&mut |item| match item {
-                ResponseStreamItem::Chunk(content) => {
-                    if !Self::isExecutionContextActiveInSharedState(
-                        &activeExecutionState,
-                        &execContext,
-                    ) {
-                        return;
-                    }
-                    if isFirstChunk {
-                        if !isSubTask {
-                            self.setInputProcessingState(InputProcessingState::Receiving {
-                                message: "enhanced_receiving_response".to_string(),
-                            });
-                        }
-                        isFirstChunk = false;
-                        runtimeSupport.logMessageTiming(
-                            "enhanced.sendMessage.firstResponseChunk",
-                            requestStartTime.clone(),
-                            Some(format!(
-                                "functionType={}, stream={}",
-                                function_type_name(&functionType),
-                                stream
-                            )),
-                        );
-                    }
-                    if !content.is_empty() {
-                        tokenRequest.markFirstOutput();
-                    }
-                    let _ = responseRevisions.append(&content);
-                    chunkCount += 1;
-                    totalChars += content.len() as i32;
-                    let currentTime = runtimeSupport.messageTimingNow().startedAtMs;
-                    if currentTime.saturating_sub(lastLogTime) > 5000 {
-                        AppLogger::trace_detail(
-                            TAG,
-                            &format!("已接收 {} 个内容块，总计 {} 个字符", chunkCount, totalChars),
-                        );
-                        lastLogTime = currentTime;
-                    }
-                    execContext.streamBuffer.push_str(&content);
-                    execContext.roundManager.appendContent(&content);
-                    responseStream.emit_chunk(content.clone());
-                }
-                ResponseStreamItem::Revision(event) => {
-                    match event.event_type {
-                        operit_util::stream::RevisableTextStream::TextStreamEventType::Savepoint => {
-                            responseRevisions.savepoint(&event.id);
-                        }
-                        operit_util::stream::RevisableTextStream::TextStreamEventType::Rollback => {
-                            match responseRevisions.rollback(&event.id) {
-                                Some(content) => {
-                                    let content = content.to_owned();
-                                    execContext.streamBuffer = content.clone();
-                                    execContext.roundManager.updateContent(content);
-                                }
-                                None => {
-                                    AppLogger::w(
-                                        TAG,
-                                        &format!(
-                                            "response rollback savepoint missing; keeping current content id={}",
-                                            event.id
-                                        ),
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    responseStream.emit_revision(event);
-                }
-            })
-            .await;
+        let mut collectionError = None;
+        provider_stream.collect(&mut |event| {
+            if !Self::isExecutionContextActiveInSharedState(&activeExecutionState, &execContext) || collectionError.is_some() { return; }
+            if isFirstChunk && event.has_model_output() {
+                if !isSubTask { self.setInputProcessingState(InputProcessingState::Receiving { message: "enhanced_receiving_response".into() }); }
+                isFirstChunk = false;
+                runtimeSupport.logMessageTiming("enhanced.sendMessage.firstResponseChunk", requestStartTime.clone(), Some(format!("functionType={}, stream={}", function_type_name(&functionType), stream)));
+            }
+            if event.has_model_output() { tokenRequest.markFirstOutput(); }
+            chunkCount += 1;
+            totalChars += event.payload_bytes() as i32;
+            collectionError = Self::forwardResponseEvent(&mut execContext, &responseStream, event).err();
+        }).await;
+        if let Some(error) = collectionError { return Err(AiServiceError::RequestFailed(error)); }
+
         if !self.isExecutionContextActive(&execContext) {
             tokenRequest.markStatus(UsageRequestStatus::CANCELLED);
         } else if provider_stream.terminal_failure().is_some() {
@@ -2536,22 +2489,21 @@ impl EnhancedAIService {
             return Ok(());
         }
 
-        let preparedRequest = execContext.preparedRequest.take()
+        let mut preparedRequest = execContext.preparedRequest.take()
             .expect("completed execution must retain its last prepared request");
         preparedRequest.completeHistory(
             &mut execContext.conversationHistory,
-            || execContext.roundManager.getCurrentRoundContent(),
+            || execContext.roundManager.parts(),
         );
         let contextWindowStart = runtimeSupport.messageTimingNow();
+        preparedRequest.appendHistory(&execContext.conversationHistory);
         let api_window = self.shared_state().last_request_api_window.filter(|&w| w > 0);
-        let completedContextWindow = match self.estimatePreparedRequestWindowWithBreakdown(
-            runtime.aiService.clone(),
-            &execContext.conversationHistory,
-            &preparedRequest.availableTools,
-            false,
+        let completedContextWindow = match runtime.aiService.lock().await.calculate_input_tokens(
+            &execContext.conversationHistory, &preparedRequest.availableTools,
         ).await {
-            Ok((windowSize, breakdown)) => {
+            Ok(windowSize) => {
                 self.shared_state().last_request_raw_est = Some(windowSize);
+                let breakdown = preparedRequest.breakdown(windowSize);
                 if let Some(api_win) = api_window {
                     Some((api_win, breakdown.map(|bd| Self::scale_context_breakdown(bd, api_win))))
                 } else {
@@ -2640,7 +2592,7 @@ impl EnhancedAIService {
         chatProviderIdOverride: Option<String>,
         chatModelIdOverride: Option<String>,
         stream: bool,
-        toolResultMessage: String,
+        toolResultParts: Vec<MessagePart>,
         callbacks: Option<Arc<dyn SendMessageCallbacks + Send + Sync>>,
         runtime: &mut SendMessageRuntime,
     ) -> Result<bool, AiServiceError> {
@@ -2649,8 +2601,8 @@ impl EnhancedAIService {
             .map(|result| result.toolName.clone())
             .collect::<Vec<_>>()
             .join(", ");
-        let toolResultMessageLen = toolResultMessage.len();
-        if toolResultMessage.trim().is_empty() {
+        let toolResultMessageLen = toolResultParts.iter().map(|part| part.content.len()).sum::<usize>();
+        if toolResultParts.is_empty() {
             return Err(AiServiceError::RequestFailed(
                 "Tool continuation requires a nonblank finalized result message".to_string(),
             ));
@@ -2691,23 +2643,9 @@ impl EnhancedAIService {
             return Ok(false);
         }
 
-        context.conversationHistory.push(PromptTurn {
-            kind: PromptTurnKind::TOOL_RESULT,
-            content: toolResultMessage,
-            tool_name: if toolNames.trim().is_empty() {
-                None
-            } else {
-                Some(toolNames.clone())
-            },
-            metadata: HashMap::new(),
-        });
-
-        let normalizedChatHistory = self
-            .conversation_service
-            .normalize_conversation_history_for_model(&context.conversationHistory);
-        context.conversationHistory.clear();
-        context.conversationHistory.extend(normalizedChatHistory);
-        let currentChatHistory = context.conversationHistory.clone();
+        context.conversationHistory.push(PromptTurn::from_parts(
+            if results.is_empty() { PromptTurnKind::USER } else { PromptTurnKind::TOOL_RESULT }, toolResultParts,
+        ));
 
         AppLogger::v_with_level(
             TAG,
@@ -2715,7 +2653,7 @@ impl EnhancedAIService {
                 "chat.tool_result.history_ready executionId={} round={} historyTurns={} messageBytes={}",
                 context.executionId,
                 context.roundManager.roundIndex,
-                currentChatHistory.len(),
+                context.conversationHistory.len(),
                 toolResultMessageLen
             ),
             operit_util::AppLogger::VERBOSE_LEVEL_2,
@@ -2771,14 +2709,17 @@ impl EnhancedAIService {
             context.workspacePath.clone(), context.workspaceFolders.clone(), runtime,
         ).await?;
 
-        let (rawTokens, rawBreakdown) = self
-            .estimatePreparedRequestWindowWithBreakdown(
-                runtime.aiService.clone(),
-                &currentChatHistory,
-                &availableTools,
-                false,
-            )
-            .await?;
+        let currentChatHistory = &context.conversationHistory;
+        let rawTokens = runtime.aiService.lock().await
+            .calculate_input_tokens(currentChatHistory, &availableTools).await?;
+        if !self.isExecutionContextActive(context) {
+            return Ok(false);
+        }
+        let rawBreakdown = {
+            let window = context.preparedRequest.as_mut().expect("tool round requires a prepared request");
+            window.advance(currentChatHistory, availableTools);
+            window.breakdown(rawTokens)
+        };
         let currentTokens = {
             let mut shared = self.shared_state();
             let prev_api = shared.last_request_api_window.filter(|&w| w > 0);
@@ -2798,16 +2739,14 @@ impl EnhancedAIService {
         };
         let calibratedBreakdown = rawBreakdown.map(|bd| Self::scale_context_breakdown(bd, currentTokens));
         self.publishRequestWindowEstimateWithBreakdown(currentTokens, calibratedBreakdown);
-        if !self.isExecutionContextActive(context) {
-            return Ok(false);
-        }
+        let availableTools = &context.preparedRequest.as_ref().expect("prepared tool round").availableTools;
 
         if maxTokens > 0 {
             let usageRatio = currentTokens as f64 / maxTokens as f64;
             if usageRatio >= tokenUsageThreshold {
                 if !isSubTask && !runtime.textOnly {
                     self.recordConversationContext(
-                        chatId.as_deref(), runtime, &currentChatHistory, &availableTools, enableThinking,
+                        chatId.as_deref(), runtime, currentChatHistory, availableTools, enableThinking,
                     );
                 }
                 AppLogger::w(
@@ -2876,7 +2815,7 @@ impl EnhancedAIService {
             );
             service
                 .send_message(SendMessageRequest {
-                    chat_history: currentChatHistory,
+                    chat_history: currentChatHistory.clone(),
                     model_parameters: modelParameters,
                     thinking: RequestThinking::for_model(
                         &runtime.modelConfig.thinking,
@@ -2905,11 +2844,6 @@ impl EnhancedAIService {
             }
         };
 
-        context.preparedRequest = Some(PreparedRequestWindow {
-            historyLength: context.conversationHistory.len(),
-            availableTools,
-        });
-
         if !self.isExecutionContextActive(context) {
             tokenRequest.markStatus(UsageRequestStatus::CANCELLED);
             turnUsage.finishRequest(&tokenRequest, self.provider_runtime_context.support()).await;
@@ -2931,52 +2865,16 @@ impl EnhancedAIService {
         let activeExecutionState = self.shared_state.clone();
         let mut chunkCount = 0usize;
         let mut totalChars = 0usize;
-        let mut responseRevisions = TextStreamRevisionTracker::new("");
-        response
-            .collect_ordered(&mut |item| match item {
-                ResponseStreamItem::Chunk(content) => {
-                    if !Self::isExecutionContextActiveInSharedState(&activeExecutionState, context)
-                    {
-                        return;
-                    }
-                    if !content.is_empty() {
-                        tokenRequest.markFirstOutput();
-                    }
-                    let _ = responseRevisions.append(&content);
-                    chunkCount += 1;
-                    totalChars += content.len();
-                    context.streamBuffer.push_str(&content);
-                    context.roundManager.appendContent(&content);
-                    collector.emit_chunk(content);
-                }
-                ResponseStreamItem::Revision(event) => {
-                    match event.event_type {
-                        operit_util::stream::RevisableTextStream::TextStreamEventType::Savepoint => {
-                            responseRevisions.savepoint(&event.id);
-                        }
-                        operit_util::stream::RevisableTextStream::TextStreamEventType::Rollback => {
-                            match responseRevisions.rollback(&event.id) {
-                                Some(content) => {
-                                    let content = content.to_owned();
-                                    context.streamBuffer = content.clone();
-                                    context.roundManager.updateContent(content);
-                                }
-                                None => {
-                                    AppLogger::w(
-                                        TAG,
-                                        &format!(
-                                            "response rollback savepoint missing; keeping current content id={}",
-                                            event.id
-                                        ),
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    collector.emit_revision(event);
-                }
-            })
-            .await;
+        let mut collectionError = None;
+        response.collect(&mut |event| {
+            if !Self::isExecutionContextActiveInSharedState(&activeExecutionState, context) || collectionError.is_some() { return; }
+            if event.has_model_output() { tokenRequest.markFirstOutput(); }
+            chunkCount += 1;
+            totalChars += event.payload_bytes();
+            collectionError = Self::forwardResponseEvent(context, collector, event).err();
+        }).await;
+        if let Some(error) = collectionError { return Err(AiServiceError::RequestFailed(error)); }
+
         if !self.isExecutionContextActive(context) {
             tokenRequest.markStatus(UsageRequestStatus::CANCELLED);
         } else if response.terminal_failure().is_some() {
@@ -3060,7 +2958,7 @@ impl EnhancedAIService {
                 return Ok(());
             }
 
-            if context.streamBuffer.trim().is_empty() {
+            if !context.roundManager.state.parts().iter().any(|part| !part.content.trim().is_empty() || part.kind == MessagePartKind::ToolCall) {
                 consecutiveEmptyResponses += 1;
                 if consecutiveEmptyResponses >= 3 {
                     return Err(AiServiceError::RequestFailed(
@@ -3071,7 +2969,7 @@ impl EnhancedAIService {
                 consecutiveEmptyResponses = 0;
             }
 
-            let continuation = match self.completeResponseRound(collector, context, disableWarning) {
+            let continuation = match self.completeResponseRound(collector, context, disableWarning)? {
                 ResponseRoundAction::Complete => return Ok(()),
                 ResponseRoundAction::Continue(continuation) => continuation,
                 ResponseRoundAction::ExecuteTools(invocations) => {
@@ -3114,7 +3012,7 @@ impl EnhancedAIService {
                 chatProviderIdOverride.clone(),
                 chatModelIdOverride.clone(),
                 stream,
-                continuation.message,
+                continuation.parts,
                 callbacks.clone(),
                 runtime,
             )
@@ -3125,164 +3023,34 @@ impl EnhancedAIService {
         }
     }
 
-    /// Finalizes the current response or returns the next tool or warning action.
-    fn completeResponseRound(
-        &mut self,
-        collector: &SharedAiResponseStream,
-        context: &mut MessageExecutionContext,
-        disableWarning: bool,
-    ) -> ResponseRoundAction {
-        if !self.isExecutionContextActive(context) {
-            return ResponseRoundAction::Complete;
-        }
-
-        let content = context.streamBuffer.trim().to_string();
-        AppLogger::v_with_level(
-            TAG,
-            &format!(
-                "chat.response.complete_start executionId={} round={} contentChars={} historyTurns={}",
-                context.executionId,
-                context.roundManager.roundIndex,
-                content.len(),
-                context.conversationHistory.len()
-            ),
-            operit_util::AppLogger::VERBOSE_LEVEL_2,
-        );
-        if content.is_empty() {
-            if !disableWarning {
-                let emptyResponseWarning =
-                    ConversationMarkupManager::createWarningStatus(ENHANCED_EMPTY_RESPONSE_WARNING);
-                context
-                    .roundManager
-                    .appendContent(&format!("\n{emptyResponseWarning}"));
-                collector.emit_chunk(emptyResponseWarning.clone());
-                return ResponseRoundAction::Continue(ToolResultContinuation {
-                    results: Vec::new(),
-                    message: emptyResponseWarning,
-                });
-            }
-            AppLogger::v_with_level(
-                TAG,
-                &format!(
-                    "chat.response.finalize_empty executionId={} round={} disableWarning=true",
-                    context.executionId, context.roundManager.roundIndex
-                ),
-                operit_util::AppLogger::VERBOSE_LEVEL_2,
-            );
-            self.finalizeAssistantResponse(&content);
-            return ResponseRoundAction::Complete;
-        }
-
-        let contentWithoutThinking = ChatUtils::remove_thinking_content(&content);
-        if contentWithoutThinking.is_empty() {
-            if disableWarning {
-                let displayContent = context.roundManager.getDisplayContent();
-                AppLogger::w(
-                    TAG,
-                    &format!(
-                        "chat.response.finalize_pure_thinking executionId={} round={} disableWarning=true",
-                        context.executionId, context.roundManager.roundIndex
-                    ),
-                );
-                self.finalizeAssistantResponse(&displayContent);
-                return ResponseRoundAction::Complete;
-            }
-            let pureThinkingWarning =
-                ConversationMarkupManager::createWarningStatus(ENHANCED_PURE_THINKING_ONLY_WARNING);
-            context
-                .roundManager
-                .appendContent(&format!("\n{pureThinkingWarning}"));
-            collector.emit_chunk(pureThinkingWarning.clone());
-            return ResponseRoundAction::Continue(ToolResultContinuation {
-                results: Vec::new(),
-                message: pureThinkingWarning,
-            });
-        }
-
-        let finalContent = self.enhanceToolDetection(&content);
-        if finalContent != content {
-            AppLogger::v_with_level(
-                TAG,
-                &format!(
-                    "chat.tool_call.normalized_xml executionId={} round={} beforeChars={} afterChars={}",
-                    context.executionId,
-                    context.roundManager.roundIndex,
-                    content.len(),
-                    finalContent.len()
-                ),
-                operit_util::AppLogger::VERBOSE_LEVEL_2,
-            );
-            context.streamBuffer.clear();
-            context.streamBuffer.push_str(&finalContent);
-            context.roundManager.updateContent(finalContent.clone());
-        }
-
-        let extractedToolInvocations = ToolExecutionManager::extractToolInvocations(&finalContent);
-        let extractedToolNames = extractedToolInvocations
-            .iter()
-            .map(|invocation| invocation.tool.name.clone())
-            .collect::<Vec<_>>()
-            .join(", ");
-        AppLogger::v_with_level(
-            TAG,
-            &format!(
-                "chat.tool_call.detected executionId={} round={} toolCount={} tools=[{}] finalChars={}",
-                context.executionId,
-                context.roundManager.roundIndex,
-                extractedToolInvocations.len(),
-                extractedToolNames,
-                finalContent.len()
-            ),
-            operit_util::AppLogger::VERBOSE_LEVEL_2,
-        );
-
-        if !self.isExecutionContextActive(context) {
-            return ResponseRoundAction::Complete;
-        }
-
-        context.conversationHistory.push(PromptTurn {
-            kind: PromptTurnKind::ASSISTANT,
-            content: context.roundManager.getCurrentRoundContent(),
-            tool_name: None,
-            metadata: HashMap::new(),
-        });
-
-        if !self.isExecutionContextActive(context) {
-            return ResponseRoundAction::Complete;
-        }
-
-        if !extractedToolInvocations.is_empty() {
-            AppLogger::v_with_level(
-                TAG,
-                &format!(
-                    "chat.tool_call.dispatch executionId={} round={} toolCount={} tools=[{}]",
-                    context.executionId,
-                    context.roundManager.roundIndex,
-                    extractedToolInvocations.len(),
-                    extractedToolNames
-                ),
-                operit_util::AppLogger::VERBOSE_LEVEL_2,
-            );
-            return ResponseRoundAction::ExecuteTools(extractedToolInvocations);
-        }
-
-        AppLogger::v_with_level(
-            TAG,
-            &format!(
-                "chat.response.finalize_no_tools executionId={} round={} displayChars={} historyTurns={}",
-                context.executionId,
-                context.roundManager.roundIndex,
-                context.roundManager.getDisplayContent().len(),
-                context.conversationHistory.len()
-            ),
-            operit_util::AppLogger::VERBOSE_LEVEL_2,
-        );
-        self.finalizeAssistantResponse(&context.roundManager.getDisplayContent());
-        ResponseRoundAction::Complete
+    /// Applies the canonical event once for tool coordination and forwards that same event downstream.
+    fn forwardResponseEvent(context: &mut MessageExecutionContext, collector: &SharedAiResponseStream, event: AiResponseEvent) -> Result<(), String> {
+        context.roundManager.state.apply(&event)?;
+        collector.emit(event);
+        Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    /// Executes one nonempty batch and returns its continuation unless execution stops.
+    /// Commits a valid round before selecting tools; text payloads never participate in dispatch.
+    fn completeResponseRound(&mut self, collector: &SharedAiResponseStream, context: &mut MessageExecutionContext, disableWarning: bool) -> Result<ResponseRoundAction, AiServiceError> {
+        if !self.isExecutionContextActive(context) { return Ok(ResponseRoundAction::Complete); }
+        context.roundManager.state.apply(&AiResponseEvent::RoundCommitted).map_err(AiServiceError::RequestFailed)?;
+        collector.emit(AiResponseEvent::RoundCommitted);
+        let parts = context.roundManager.parts();
+        let invocations = ToolExecutionManager::invocationsFromParts(&parts).map_err(AiServiceError::RequestFailed)?;
+        let hasBody = parts.iter().any(|part| matches!(part.kind, MessagePartKind::Markdown | MessagePartKind::Status) && !part.content.trim().is_empty());
+        let hasThinking = parts.iter().any(|part| part.kind == MessagePartKind::Thinking && !part.content.trim().is_empty());
+        if !parts.is_empty() { context.conversationHistory.push(PromptTurn::from_parts(PromptTurnKind::ASSISTANT, parts)); }
+        if !invocations.is_empty() { return Ok(ResponseRoundAction::ExecuteTools(invocations)); }
+        if !hasBody && !disableWarning {
+            let warning = if hasThinking { ENHANCED_PURE_THINKING_ONLY_WARNING } else { ENHANCED_EMPTY_RESPONSE_WARNING };
+            let part = MessagePart::status(format!("warning-{}", uuid::Uuid::new_v4().simple()), 0, warning.into(), BTreeMap::from([("type".into(), "warning".into())]));
+            collector.emit(AiResponseEvent::Part(part.clone()));
+            return Ok(ResponseRoundAction::Continue(ToolResultContinuation { results: Vec::new(), parts: vec![part] }));
+        }
+        self.finalizeAssistantResponse(&context.roundManager.getDisplayContent());
+        Ok(ResponseRoundAction::Complete)
+    }
+
     async fn handleToolInvocation(
         &mut self,
         collector: &SharedAiResponseStream,
@@ -3377,8 +3145,7 @@ impl EnhancedAIService {
         };
         let ToolExecutionBatch {
             results: allToolResults,
-            message: toolResultMessage,
-            displayMessage,
+            parts: toolResultParts,
             routeChangeIntent,
         } = toolBatch.map_err(AiServiceError::RequestFailed)?;
         let routeChangeTargetNodeId = routeChangeIntent
@@ -3395,7 +3162,7 @@ impl EnhancedAIService {
                 context.roundManager.roundIndex,
                 toolInvocations.len(),
                 allToolResults.len(),
-                toolResultMessage.len()
+                toolResultParts.iter().map(|part| part.content.len()).sum::<usize>()
             ),
             operit_util::AppLogger::VERBOSE_LEVEL_2,
         );
@@ -3404,10 +3171,7 @@ impl EnhancedAIService {
             return Ok(None);
         }
 
-        let content = format!("\n{displayMessage}\n");
-        context.streamBuffer.push_str(&content);
-        context.roundManager.appendContent(&content);
-        collector.emit_chunk(content);
+        for part in &toolResultParts { collector.emit(AiResponseEvent::Part(part.clone())); }
 
         if let Some(targetNodeId) = routeChangeTargetNodeId {
             AppLogger::i(
@@ -3422,104 +3186,10 @@ impl EnhancedAIService {
 
         Ok(Some(ToolResultContinuation {
             results: allToolResults,
-            message: toolResultMessage,
+            parts: toolResultParts,
         }))
     }
 
-    fn canonicalToolInvocationSignature(
-        tool_match: &operit_util::ChatMarkupRegex::ToolCallMatch,
-    ) -> String {
-        let mut params = std::collections::BTreeMap::new();
-        for (start, end) in operit_util::ChatMarkupRegex::tag_ranges(&tool_match.body, "param") {
-            let raw = &tool_match.body[start..end];
-            let name = operit_util::ChatMarkupRegex::attr_value(raw, "name").unwrap_or_default();
-            let val = raw
-                .split_once('>')
-                .and_then(|(_, tail)| tail.rsplit_once("</").map(|(body, _)| body))
-                .unwrap_or_default()
-                .replace("&quot;", "\"")
-                .replace("&apos;", "'")
-                .replace("&lt;", "<")
-                .replace("&gt;", ">")
-                .replace("&amp;", "&")
-                .trim()
-                .to_string();
-            let normalized_val = serde_json::from_str::<Value>(&val)
-                .map(|v| v.to_string())
-                .unwrap_or(val);
-            params.insert(name, normalized_val);
-        }
-        format!("{}:{:?}", tool_match.name.trim(), params)
-    }
-
-    fn enhanceToolDetection(&self, content: &str) -> String {
-        if !ChatMarkupRegex::contains_tool_tag(content) {
-            return content.to_string();
-        }
-        let matches = ChatMarkupRegex::tool_call_matches(content);
-        let has_native_tool_tag = matches
-            .iter()
-            .any(|m| m.tag_name.to_ascii_lowercase().starts_with("tool_"));
-        let mut seen_signatures = std::collections::HashSet::new();
-        let mut output = String::new();
-        let mut cursor = 0;
-        for tool_match in matches {
-            output.push_str(&content[cursor..tool_match.start]);
-            let xml = &content[tool_match.start..tool_match.end];
-            let open_slice = xml.split('>').next().unwrap_or("");
-            let is_proxy_echo = has_native_tool_tag
-                && tool_match.tag_name.eq_ignore_ascii_case("tool")
-                && operit_util::ChatMarkupRegex::attr_value(open_slice, "call_id")
-                    .is_some_and(|id| id.starts_with("part-"));
-            let sig = Self::canonicalToolInvocationSignature(&tool_match);
-            if is_proxy_echo || !seen_signatures.insert(sig) {
-                cursor = tool_match.end;
-                continue;
-            }
-            let tagName = ChatMarkupRegex::extract_opening_tag_name(xml);
-            if tagName
-                .as_deref()
-                .map(|name| {
-                    ChatMarkupRegex::is_tool_tag_name(Some(name)) && self.isToolXmlBlock(xml, name)
-                })
-                .unwrap_or(false)
-            {
-                output.push_str(&self.normalizeToolXml(xml));
-            } else {
-                output.push_str(xml);
-            }
-            cursor = tool_match.end;
-        }
-        output.push_str(&content[cursor..]);
-        output
-    }
-
-    fn normalizeToolXml(&self, xml: &str) -> String {
-        let mut result = xml.trim().to_string();
-        if let Some(toolTagName) = ChatMarkupRegex::extract_opening_tag_name(&result) {
-            if ChatMarkupRegex::is_tool_tag_name(Some(&toolTagName)) {
-                let tool_attr = Regex::new(&format!(
-                    r#"(?i)<{}\s+name\s*="#,
-                    regex::escape(&toolTagName)
-                ))
-                .expect("tool regex must compile");
-                result = tool_attr
-                    .replace_all(&result, format!("<{} name=", toolTagName))
-                    .to_string();
-            }
-        }
-        Regex::new(r#"<param\s+name\s*="#)
-            .expect("param regex must compile")
-            .replace_all(&result, "<param name=")
-            .to_string()
-    }
-
-    fn isToolXmlBlock(&self, xml: &str, tagName: &str) -> bool {
-        let trimmed = xml.trim();
-        trimmed.ends_with("/>") || trimmed.contains(&format!("</{tagName}>"))
-    }
-
-    /// Retains the completed reply for the runtime that owns state and notifications.
     fn finalizeAssistantResponse(&mut self, content: &str) {
         self.shared_state().last_reply_content = Some(content.to_string());
     }
@@ -3695,7 +3365,7 @@ fn apply_finalized_current_user_turn(
         return history;
     }
 
-    history.push(PromptTurn {
+    history.push(PromptTurn { parts: Vec::new(),
         kind: PromptTurnKind::USER,
         content: finalizedCurrentMessage.to_string(),
         tool_name: None,
@@ -4370,7 +4040,7 @@ mod completed_request_window_tests {
     use std::collections::HashMap;
 
     fn turn(kind: PromptTurnKind, content: &str) -> PromptTurn {
-        PromptTurn { kind, content: content.into(), tool_name: None, metadata: HashMap::new() }
+        PromptTurn { parts: Vec::new(), kind, content: content.into(), tool_name: None, metadata: HashMap::new() }
     }
 
     #[test]
@@ -4381,7 +4051,7 @@ mod completed_request_window_tests {
             turn(PromptTurnKind::ASSISTANT, "completed reply"),
         ];
         let prefix = history.as_ptr();
-        let request = PreparedRequestWindow { historyLength: 2, availableTools: Vec::new() };
+        let request = PreparedRequestWindow { historyLength: 2, ..Default::default() };
         request.completeHistory(&mut history, || panic!("already recorded response must not be copied"));
         assert_eq!(history.as_ptr(), prefix);
         assert_eq!(history.len(), 3);
@@ -4392,8 +4062,8 @@ mod completed_request_window_tests {
     #[test]
     fn pure_thinking_completion_is_included_once_when_normal_history_append_was_skipped() {
         let mut history = vec![turn(PromptTurnKind::USER, "question")];
-        let request = PreparedRequestWindow { historyLength: 1, availableTools: Vec::new() };
-        request.completeHistory(&mut history, || "<think>thinking only</think>".into());
+        let request = PreparedRequestWindow { historyLength: 1, ..Default::default() };
+        request.completeHistory(&mut history, || vec![operit_model::MessagePart::MessagePart::thinking("thinking".into(), 0, "thinking only".into())]);
         request.completeHistory(&mut history, || panic!("response must be included only once"));
         assert_eq!(history.len(), 2);
         assert_eq!(history[1].kind, PromptTurnKind::ASSISTANT);
@@ -4402,8 +4072,8 @@ mod completed_request_window_tests {
     #[test]
     fn empty_completion_does_not_create_a_synthetic_assistant_turn() {
         let mut history = vec![turn(PromptTurnKind::USER, "question")];
-        let request = PreparedRequestWindow { historyLength: 1, availableTools: Vec::new() };
-        request.completeHistory(&mut history, String::new);
+        let request = PreparedRequestWindow { historyLength: 1, ..Default::default() };
+        request.completeHistory(&mut history, Vec::new);
         assert_eq!(history.len(), 1);
     }
 
@@ -4414,12 +4084,12 @@ mod completed_request_window_tests {
             turn(PromptTurnKind::ASSISTANT, "tool invocation"),
             turn(PromptTurnKind::TOOL_RESULT, "tool result"),
         ];
-        let request = PreparedRequestWindow { historyLength: 3, availableTools: Vec::new() };
-        request.completeHistory(&mut history, || "reply after tool result".into());
+        let request = PreparedRequestWindow { historyLength: 3, ..Default::default() };
+        request.completeHistory(&mut history, || vec![operit_model::MessagePart::MessagePart::markdown("reply".into(), 0, "reply after tool result".into())]);
         request.completeHistory(&mut history, || panic!("last round must not be duplicated"));
         assert_eq!(history.len(), 4);
         assert_eq!(history[2].kind, PromptTurnKind::TOOL_RESULT);
-        assert_eq!(history[3].content, "reply after tool result");
+        assert_eq!(history[3].parts[0].content, "reply after tool result");
     }
 }
 
@@ -5005,60 +4675,67 @@ pub fn calculate_context_window_breakdown(
     if total_window_size <= 0 {
         return None;
     }
-    let mut raw_system = 0i64;
-    let mut raw_tools = if available_tools.is_empty() {
-        0
-    } else {
-        let tools_json = StructuredToolCallBridge::buildToolsArray(Some(available_tools)).to_string();
-        ChatUtils::estimate_token_count(&tools_json)
-    };
-    let mut raw_files = 0i64;
-    let mut raw_tool_results = 0i64;
-    let mut raw_conversation = 0i64;
+    let mut counts = ContextWindowBreakdown::default();
+    counts.toolTokens = schema_tokens(available_tools);
+    count_history(&mut counts, prepared_history, !available_tools.is_empty());
+    (counts != ContextWindowBreakdown::default()).then_some(counts)
+}
 
+/// Estimates the declarations shared by all turns in a request.
+fn schema_tokens(tools: &[ToolPrompt]) -> i64 {
+    StructuredToolCallBridge::buildToolsJson(Some(tools)).as_deref().map_or(0, ChatUtils::estimate_token_count)
+}
+
+/// Accumulates semantic payloads without rebuilding a provider request.
+fn count_history(counts: &mut ContextWindowBreakdown, prepared_history: &[PromptTurn], native: bool) {
     for turn in prepared_history {
+        let mut text = std::borrow::Cow::Borrowed(&turn.content);
+        for part in &turn.parts {
+            match part.kind {
+                MessagePartKind::ToolCall if !part.isValidatedToolCall() => continue,
+                MessagePartKind::ToolCall => {
+                    let call = if native {
+                        StructuredToolCallBridge::toolCall(part).to_string()
+                    } else {
+                        MessagePartCodec::assistantMarkup(std::slice::from_ref(part))
+                    };
+                    counts.toolTokens += ChatUtils::estimate_token_count(&call);
+                }
+                MessagePartKind::ToolResult => {
+                    if part.incomplete || part.toolCallId.as_deref().is_none_or(str::is_empty) { continue; }
+                    let payload = part.attributes.get("model_content").unwrap_or(&part.content);
+                    counts.toolResultTokens += ChatUtils::estimate_token_count(payload);
+                }
+                MessagePartKind::Markdown | MessagePartKind::Status => text.to_mut().push_str(&part.content),
+                MessagePartKind::Thinking => continue,
+            }
+        }
+        if text.is_empty() { continue; }
         match turn.kind {
             PromptTurnKind::SYSTEM => {
-                raw_system += ChatUtils::estimate_token_count(&turn.content);
+                counts.systemPromptTokens += ChatUtils::estimate_token_count(&text);
             }
             PromptTurnKind::TOOL_CALL => {
-                raw_tools += ChatUtils::estimate_token_count(&turn.content);
+                counts.toolTokens += ChatUtils::estimate_token_count(&text);
             }
             PromptTurnKind::TOOL_RESULT => {
-                raw_tool_results += ChatUtils::estimate_token_count(&turn.content);
+                counts.toolResultTokens += ChatUtils::estimate_token_count(&text);
             }
             PromptTurnKind::ASSISTANT | PromptTurnKind::SUMMARY => {
-                raw_conversation += ChatUtils::estimate_token_count(&turn.content);
+                counts.conversationTokens += ChatUtils::estimate_token_count(&text);
             }
             PromptTurnKind::USER => {
                 let (file_tokens, text_tokens) =
-                    estimate_user_turn_file_and_text_tokens(&turn.content);
-                raw_files += file_tokens;
-                raw_conversation += text_tokens;
+                    estimate_user_turn_file_and_text_tokens(&text);
+                counts.fileTokens += file_tokens;
+                counts.conversationTokens += text_tokens;
             }
         }
     }
 
-    let raw = [
-        raw_system,
-        raw_tools,
-        raw_files,
-        raw_tool_results,
-        raw_conversation,
-    ];
-    if raw.iter().all(|&value| value <= 0) {
-        return None;
-    }
-    let allocated = distribute_tokens_proportionally(raw, total_window_size);
-    Some(ContextWindowBreakdown {
-        systemPromptTokens: allocated[0],
-        toolTokens: allocated[1],
-        fileTokens: allocated[2],
-        toolResultTokens: allocated[3],
-        conversationTokens: allocated[4],
-    })
 }
 
+/// Separates attachment markup from authored user text.
 fn estimate_user_turn_file_and_text_tokens(content: &str) -> (i64, i64) {
     let mut ranges = ChatMarkupRegex::attachment_ranges(content);
     ranges.extend(ChatMarkupRegex::workspace_attachment_ranges(content));
@@ -5104,50 +4781,15 @@ fn estimate_user_turn_file_and_text_tokens(content: &str) -> (i64, i64) {
     (file_tokens, text_tokens)
 }
 
-fn distribute_tokens_proportionally<const N: usize>(raw: [i64; N], total: i64) -> [i64; N] {
-    let clean = raw.map(|value| value.max(0));
-    let raw_sum: i128 = clean.iter().map(|&value| i128::from(value)).sum();
-    if raw_sum <= 0 || total <= 0 {
-        return [0; N];
-    }
-    let total_i128 = i128::from(total);
-    let mut allocated = [0i64; N];
-    let mut remainders = [(-1i128, 0usize); N];
-    let mut assigned = 0i128;
-    for (index, &value) in clean.iter().enumerate() {
-        if value == 0 {
-            remainders[index] = (-1, index);
-            continue;
-        }
-        let numerator = i128::from(value) * total_i128;
-        let base = numerator / raw_sum;
-        allocated[index] = base as i64;
-        assigned += base;
-        remainders[index] = (numerator % raw_sum, index);
-    }
-    let mut leftover = (total_i128 - assigned) as usize;
-    remainders.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(&right.1)));
-    for (remainder, index) in remainders {
-        if leftover == 0 {
-            break;
-        }
-        if remainder < 0 {
-            continue;
-        }
-        allocated[index] += 1;
-        leftover -= 1;
-    }
-    allocated
-}
-
 #[cfg(test)]
 mod context_window_breakdown_tests {
-    use super::calculate_context_window_breakdown;
+    use super::{calculate_context_window_breakdown, ChatUtils, MessagePart, PreparedRequestWindow};
     use operit_model::PromptTurn::{PromptTurn, PromptTurnKind};
     use operit_model::ToolPrompt::ToolPrompt;
 
+    /// Provider overhead must not change any category estimate.
     #[test]
-    fn splits_all_five_categories_and_conserves_total_tokens() {
+    fn splits_all_five_categories_independently_of_window_size() {
         let history = vec![
             PromptTurn::new(
                 PromptTurnKind::SYSTEM,
@@ -5181,16 +4823,65 @@ mod context_window_breakdown_tests {
         assert!(breakdown.fileTokens > 0);
         assert!(breakdown.toolResultTokens > 0);
         assert!(breakdown.conversationTokens > 0);
-        assert_eq!(
-            breakdown.systemPromptTokens
-                + breakdown.toolTokens
-                + breakdown.fileTokens
-                + breakdown.toolResultTokens
-                + breakdown.conversationTokens,
-            1200
-        );
+        assert_eq!(breakdown.systemPromptTokens, ChatUtils::estimate_token_count(&history[0].content));
+        assert_eq!(Some(breakdown), calculate_context_window_breakdown(&history, &tools, 80_000));
     }
 
+    /// Large semantic history must not inflate the original system instructions.
+    #[test]
+    fn structured_history_counts_visible_payloads_once() {
+        let mut result = MessagePart::toolResult("result".into(), 2, Some("id".into()),
+            "read_file".into(), "success".into(), "display only".into());
+        result.attributes.insert("model_content".into(), "data".repeat(30_000));
+        let history = [
+            PromptTurn::new(PromptTurnKind::SYSTEM, "rule"),
+            PromptTurn::from_parts(PromptTurnKind::USER, vec![MessagePart::markdown(
+                "user".into(), 0, "test <attachment id=\"a\" filename=\"cfg.json\" type=\"application/json\">{}</attachment>".into())]),
+            PromptTurn::from_parts(PromptTurnKind::ASSISTANT, vec![
+                MessagePart::markdown("reply".into(), 0, "text".repeat(40_000)),
+                MessagePart::toolCall("call".into(), 1, "id".into(), "read_file".into(),
+                    std::collections::BTreeMap::from([("path".into(), "path".repeat(500))])),
+                result,
+            ]),
+        ];
+        for tools in [vec![], vec![ToolPrompt::new("read_file".into(), "Read".into())]] {
+            let counts = calculate_context_window_breakdown(&history, &tools, 80_000).unwrap();
+            assert_eq!(counts.systemPromptTokens, 1);
+            assert_eq!(counts.conversationTokens, 40_001);
+            assert_eq!(counts.toolResultTokens, 30_000);
+            assert!(counts.toolTokens >= 500);
+            assert!(counts.fileTokens > 0);
+        }
+    }
+
+    /// Appended history and changing tool schemas must match independent full estimates.
+    #[test]
+    fn incremental_counts_match_full_history_across_tool_rounds() {
+        let history = [
+            PromptTurn::new(PromptTurnKind::SYSTEM, "instructions"),
+            PromptTurn::from_parts(PromptTurnKind::ASSISTANT, vec![MessagePart::toolCall(
+                "call".into(), 0, "id".into(), "read_file".into(), Default::default(),
+            )]),
+            PromptTurn::from_parts(PromptTurnKind::TOOL_RESULT, vec![MessagePart::toolResult(
+                "result".into(), 0, Some("id".into()), "read_file".into(), "success".into(), "data".repeat(1000),
+            )]),
+            PromptTurn::new(PromptTurnKind::ASSISTANT, "finished"),
+        ];
+        let tools = vec![ToolPrompt::new("read_file".into(), "Read".into())];
+        let changed = vec![ToolPrompt::new("read_file".into(), "Read a long file".into())];
+        let mut window = PreparedRequestWindow::default();
+        for (length, declarations) in [(1, tools.clone()), (3, tools.clone()), (3, changed), (3, vec![]), (3, tools)] {
+            let prefix = &history[..length];
+            let expected = calculate_context_window_breakdown(prefix, &declarations, 5000);
+            window.advance(prefix, declarations);
+            assert_eq!(window.breakdown(5000), expected);
+        }
+        window.appendHistory(&history);
+        window.appendHistory(&history);
+        assert_eq!(window.breakdown(5000), calculate_context_window_breakdown(&history, &window.availableTools, 5000));
+    }
+
+    /// Empty input must not create synthetic category counts.
     #[test]
     fn zero_window_or_empty_categories_return_none_without_inventing_buckets() {
         let history = vec![PromptTurn::new(PromptTurnKind::USER, "Hello world")];
@@ -5202,6 +4893,6 @@ mod context_window_breakdown_tests {
         assert_eq!(text_only.toolTokens, 0);
         assert_eq!(text_only.fileTokens, 0);
         assert_eq!(text_only.toolResultTokens, 0);
-        assert_eq!(text_only.conversationTokens, 50);
+        assert_eq!(text_only.conversationTokens, 3);
     }
 }

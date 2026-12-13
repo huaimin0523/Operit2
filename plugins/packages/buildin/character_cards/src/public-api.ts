@@ -104,6 +104,11 @@ export async function chatConfigurationBindingWriteApi(event: ToolPkg.PublicApiE
   return dispatchDomain("chat.configuration.binding.write", parseDomainPayload("chat.configuration.binding.write", event.payload));
 }
 
+/** Validates and executes the chat.configuration.binding.applyActive public domain method. */
+export async function chatConfigurationBindingApplyActiveApi(event: ToolPkg.PublicApiEvent<DomainInput<"chat.configuration.binding.applyActive">>): Promise<DomainOutput<"chat.configuration.binding.applyActive">> {
+  return dispatchDomain("chat.configuration.binding.applyActive", parseDomainPayload("chat.configuration.binding.applyActive", event.payload));
+}
+
 /** Deletes an existing binding through the same authoritative file service. */
 export async function chatConfigurationBindingDeleteApi(event: ToolPkg.PublicApiEvent<DomainInput<"chat.configuration.binding.delete">>): Promise<DomainOutput<"chat.configuration.binding.delete">> {
   return dispatchDomain("chat.configuration.binding.delete", parseDomainPayload("chat.configuration.binding.delete", event.payload));
@@ -119,6 +124,7 @@ export function registerChatConfigurationApis(): void {
   ToolPkg.registerApi({ name: "chat.configuration.binding.find", function: chatConfigurationBindingFindApi });
   ToolPkg.registerApi({ name: "chat.configuration.binding.read", function: chatConfigurationBindingReadApi });
   ToolPkg.registerApi({ name: "chat.configuration.binding.write", function: chatConfigurationBindingWriteApi });
+  ToolPkg.registerApi({ name: "chat.configuration.binding.applyActive", function: chatConfigurationBindingApplyActiveApi });
   ToolPkg.registerApi({ name: "chat.configuration.binding.delete", function: chatConfigurationBindingDeleteApi });
 }
 
@@ -214,6 +220,11 @@ export async function snapshotApi(event: ToolPkg.PublicApiEvent<DomainInput<"sna
 /** Validates and executes the character.list public domain method. */
 export async function characterListApi(event: ToolPkg.PublicApiEvent<DomainInput<"character.list">>): Promise<DomainOutput<"character.list">> {
   return dispatchDomain("character.list", parseDomainPayload("character.list", event.payload));
+}
+
+/** Validates and executes the character.reorder public domain method. */
+export async function characterReorderApi(event: ToolPkg.PublicApiEvent<DomainInput<"character.reorder">>): Promise<DomainOutput<"character.reorder">> {
+  return dispatchDomain("character.reorder", parseDomainPayload("character.reorder", event.payload));
 }
 
 /** Validates and executes the character.get public domain method. */
@@ -539,6 +550,7 @@ export function registerDomainApis(): void {
   registerChatConfigurationApis();
   ToolPkg.registerApi<DomainInput<"snapshot">, DomainOutput<"snapshot">>({ name: "snapshot", function: snapshotApi });
   ToolPkg.registerApi<DomainInput<"character.list">, DomainOutput<"character.list">>({ name: "character.list", function: characterListApi });
+  ToolPkg.registerApi<DomainInput<"character.reorder">, DomainOutput<"character.reorder">>({ name: "character.reorder", function: characterReorderApi });
   ToolPkg.registerApi<DomainInput<"character.get">, DomainOutput<"character.get">>({ name: "character.get", function: characterGetApi });
   ToolPkg.registerApi<DomainInput<"character.create">, DomainOutput<"character.create">>({ name: "character.create", function: characterCreateApi });
   ToolPkg.registerApi<DomainInput<"character.update">, DomainOutput<"character.update">>({ name: "character.update", function: characterUpdateApi });

@@ -23,6 +23,8 @@ export interface Card {
   sharedMemoryId: string | null;
   sharedMemoryMounts: SharedMemoryMount[];
   toolAccessConfig: ToolAccessConfig;
+  /** Explicit manual display position; lower values render first. Persisted so role order survives storage key sorting. */
+  sortOrder: number;
   createdAt: number;
   updatedAt: number;
 }
@@ -303,7 +305,7 @@ export type Request =
   | { action: "writeMemorySearchConfig"; ownerKey: string; config: MemorySearchConfig }
   | { action: "writeMemoryOwnerSettings"; ownerKey: string; settings: MemorySettings; config: MemorySearchConfig }
   | { action: "combinePrompts"; characterId: string; additionalTagIds: string[]; promptFunctionType: "CHAT" | "VOICE" }
-  | { action: "importCharacter"; format: "operit" | "tavern"; content: string }
+  | ({ action: "importCharacter" } & import("./api").DomainInput<"character.import">)
   | { action: "exportCharacter"; id: string; format: "operit" | "tavern" }
   | { action: "importGroup"; content: string }
   | { action: "exportGroup"; id: string }

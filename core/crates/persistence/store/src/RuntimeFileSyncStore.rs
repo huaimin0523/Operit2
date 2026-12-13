@@ -86,10 +86,9 @@ impl RuntimeFileSyncStore {
 
     /// Observe durable originals once per page; failed file application remains pending.
     pub fn prepareSyncedOperations(&self, operations: &[SyncOperation]) -> Result<(), String> {
-        let valid = operations.iter().filter(|op| Self::isCompleteState(op)
+        self.syncOperationStore.observeOperations(operations.iter().filter(|op| Self::isCompleteState(op)
             && requireSpaceFile(&op.entityId).is_ok() && FileUtils::isPortableFilePath(&op.entityId)
-            && Self::requiredBlob(op).is_ok()).cloned().collect::<Vec<_>>();
-        self.syncOperationStore.appendOperations(&valid).map_err(|e|e.to_string())
+            && Self::requiredBlob(op).is_ok())).map_err(|e|e.to_string())
     }
 
     /// Creates a runtime file synchronization store over one host and operation root.
@@ -118,33 +117,45 @@ impl RuntimeFileSyncStore {
             .map_err(|error| error.to_string())
     }
 
-    /// Writes explicit changes and initial seeds through the same file synchronization path.
-    fn writeSnapshot(&self, storagePath: &str, content: &[u8], initial: bool) -> Result<(), String> {
-        if initial && self.hasSnapshot(storagePath)? {
-            return Ok(());
-        }
+    /// Excludes files whose database owner journals its own records.
+    fn requireFileOwner(&self, storagePath: &str) -> Result<(), String> {
         requireSpaceFile(storagePath)?;
         if crate::PluginStorage::ownsFile(self.storageHost.clone(),storagePath).map_err(|e|e.to_string())? {
             return Err("Registered database files require record-level storage operations".into());
         }
+        Ok(())
+    }
+
+    /// Writes explicit changes and initial seeds through the same file synchronization path.
+    fn writeSnapshot(&self, storagePath: &str, content: &[u8], initial: bool) -> Result<(), String> {
+        if initial && self.hasSnapshot(storagePath)? { return Ok(()); }
+        self.requireFileOwner(storagePath)?;
         if crate::WorkspaceFileSyncStore::WorkspaceFileSyncStore::manages(storagePath) {
             return crate::WorkspaceFileSyncStore::WorkspaceFileSyncStore::new(self.storageHost.clone(), self.syncRootPath.clone())
                 .trackPaths(&[storagePath], || self.storageHost.writeBytes(storagePath, content).map_err(|e| e.to_string()));
         }
-        self.storageHost
-            .writeBytes(storagePath, content)
-            .map_err(|error| error.to_string())?;
-        if FileUtils::isPortableFilePath(storagePath) { self.recordSnapshot(storagePath, content, initial)?; }
+        self.storageHost.writeBytes(storagePath, content).map_err(|error| error.to_string())?;
+        if FileUtils::isPortableFilePath(storagePath) { self.recordSnapshot(storagePath, Some(content), initial)?; }
         Ok(())
     }
 
     /// Records observed bytes without rewriting an externally edited workspace file.
-    pub(crate) fn recordSnapshot(&self, storagePath: &str, content: &[u8], initial: bool) -> Result<RuntimeFileSyncReference, String> {
-        requireSpaceFile(storagePath)?;
-        if crate::PluginStorage::ownsFile(self.storageHost.clone(),storagePath).map_err(|e|e.to_string())? {
-            return Err("Registered database files require record-level storage operations".into());
-        }
-        let reference = RuntimeFileSyncReference { contentHash: contentHash(content), size: i64::try_from(content.len()).map_err(|_| "File is too large")? };
+    pub(crate) fn recordSnapshot(&self, storagePath: &str, content: Option<&[u8]>, initial: bool) -> Result<RuntimeFileSyncReference, String> {
+        self.requireFileOwner(storagePath)?;
+        let reference = match content {
+            Some(content) => RuntimeFileSyncReference { contentHash: contentHash(content), size: i64::try_from(content.len()).map_err(|_| "File is too large")? },
+            None => {
+                let mut digest = Sha256::new();
+                let mut size = 0;
+                loop {
+                    let chunk = self.storageHost.readBytesRange(storagePath, size, 1024 * 1024).map_err(|e| e.to_string())?;
+                    if chunk.is_empty() { break; }
+                    size += chunk.len() as u64;
+                    digest.update(chunk);
+                }
+                RuntimeFileSyncReference { contentHash: format!("{:x}", digest.finalize()), size: i64::try_from(size).map_err(|_| "File is too large")? }
+            }
+        };
         let mut deviceId = self.syncOperationStore.localDeviceId().map_err(|error| error.to_string())?;
         let modifiedAt = Some(self.storageHost.modifiedAt(storagePath).map_err(|e| e.to_string())?);
         let mut payload = serde_json::to_value(RuntimeFileSnapshot { reference: reference.clone(), modifiedAt }).map_err(|e| e.to_string())?;
@@ -165,12 +176,12 @@ impl RuntimeFileSyncStore {
 
     /// Republishes current bytes and tombstones before retiring the captured file history.
     pub fn resetTransactions(&self) -> Result<usize, String> {
-        crate::WorkspaceFileSyncStore::WorkspaceFileSyncStore::new(self.storageHost.clone(), self.syncRootPath.clone()).track(|| {
+        let managed = crate::WorkspaceFileSyncStore::WorkspaceFileSyncStore::new(self.storageHost.clone(), self.syncRootPath.clone());
+        managed.track(|| {
             let originals = self.syncOperationStore.withJournal(|journal|journal.headers(None)).map_err(|e|e.to_string())?
                 .into_iter().filter(|record|record.domain == RUNTIME_FILE_SYNC_DOMAIN).collect::<Vec<_>>();
             let paths = originals.iter().map(|record|record.entity_id.clone()).collect::<std::collections::BTreeSet<_>>();
             let mut replaced = std::collections::BTreeSet::new();
-            let managed = crate::WorkspaceFileSyncStore::WorkspaceFileSyncStore::new(self.storageHost.clone(), self.syncRootPath.clone());
             for path in paths {
                 if !FileUtils::isPortableFilePath(&path) || requireSpaceFile(&path).is_err() || crate::PluginStorage::ownsFile(self.storageHost.clone(),&path).map_err(|e|e.to_string())? { continue; }
                 let limit = if crate::WorkspaceFileSyncStore::WorkspaceFileSyncStore::manages(&path) {
@@ -181,44 +192,36 @@ impl RuntimeFileSyncStore {
                         Some(limit) => crate::FileSyncPolicy::readLimited(self.storageHost.as_ref(), &path, limit)?,
                         None => self.storageHost.readBytes(&path).map_err(|e|e.to_string())?,
                     };
-                    self.recordSnapshot(&path, &bytes, false)?;
+                    self.recordSnapshot(&path, Some(&bytes), false)?;
                 } else { self.recordDeletion(&path)?; }
                 replaced.insert(path);
             }
             self.syncOperationStore.withJournal(|journal|journal.transaction(|tx|crate::Transaction::Journal::retire_ids(tx,
                 originals.into_iter().filter(|record| replaced.contains(&record.entity_id)).map(|record|record.op_id)))).map_err(|e|e.to_string())?;
-            let count = replaced.len();
-            Ok(count)
+            Ok(replaced.len())
         })
     }
 
     /// Appends bytes to a Space file and records the resulting complete snapshot.
     pub fn appendBytes(&self, storagePath: &str, content: &[u8]) -> Result<(), String> {
-        requireSpaceFile(storagePath)?;
-        if crate::PluginStorage::ownsFile(self.storageHost.clone(),storagePath).map_err(|e|e.to_string())? {
-            return Err("Registered database files require record-level storage operations".into());
-        }
+        self.requireFileOwner(storagePath)?;
         self.trackChanges(&[storagePath.into()], || self.storageHost.appendBytes(storagePath, content).map_err(|e| e.to_string()))
     }
 
     /// Deletes a Space file and records a synchronized tombstone.
     pub fn delete(&self, storagePath: &str) -> Result<(), String> {
-        requireSpaceFile(storagePath)?;
-        if crate::PluginStorage::ownsFile(self.storageHost.clone(),storagePath).map_err(|e|e.to_string())? {
-            return Err("Registered database files require record-level storage operations".into());
-        }
+        self.requireFileOwner(storagePath)?;
+        let remove = || -> Result<(), String> {
+            if self.storageHost.exists(storagePath).map_err(|e|e.to_string())? {
+                self.storageHost.delete(storagePath, false).map_err(|e|e.to_string())?;
+            }
+            Ok(())
+        };
         if crate::WorkspaceFileSyncStore::WorkspaceFileSyncStore::manages(storagePath) {
             return crate::WorkspaceFileSyncStore::WorkspaceFileSyncStore::new(self.storageHost.clone(), self.syncRootPath.clone())
-                .trackPaths(&[storagePath], || {
-                    if self.storageHost.exists(storagePath).map_err(|e| e.to_string())? {
-                        self.storageHost.delete(storagePath, false).map_err(|e| e.to_string())?;
-                    }
-                    Ok(())
-                });
+                .trackPaths(&[storagePath], remove);
         }
-        if self.storageHost.exists(storagePath).map_err(|e|e.to_string())? {
-            self.storageHost.delete(storagePath, false).map_err(|e|e.to_string())?;
-        }
+        remove()?;
         self.recordDeletion(storagePath)
     }
 
@@ -251,7 +254,7 @@ impl RuntimeFileSyncStore {
                 .map(|(path, _)| path.clone()).collect::<Vec<_>>();
             for path in changed {
                 let Some(bytes) = after.read(&path, self.storageHost.readBytes(&path))? else { continue; };
-                self.recordSnapshot(&path, &bytes, false)?;
+                self.recordSnapshot(&path, Some(&bytes), false)?;
             }
             for path in before.files.keys() {
                 if after.files.contains_key(path) || after.excludes(path) { continue; }
@@ -330,47 +333,73 @@ impl RuntimeFileSyncStore {
                 .apply(storagePath, operation, payload);
         }
         let store = Self::new(storageHost.clone(), syncRootPath);
+        let reference = store.materializeFile(storagePath, operation, payload)?;
+        store.indexMaterializedFile(storagePath, reference.as_ref())
+    }
+
+    /// Publishes independent ordinary files, then commits successful indices and versions once.
+    pub fn materializeFiles(&self, operations: &[SyncOperation]) -> Result<std::collections::BTreeMap<String, Result<(), String>>, String> {
+        let decisions = self.syncOperationStore.shouldApplyOperations(operations).map_err(|error| error.to_string())?;
+        let mut outcomes = std::collections::BTreeMap::new();
+        let mut committed = Vec::new();
+        let mut references = Vec::new();
+        for (operation, apply) in operations.iter().zip(decisions) {
+            let result = if !Self::isCompleteState(operation) {
+                Err("Ordinary file batch requires complete file states".into())
+            } else if apply {
+                self.materializeFile(&operation.entityId, &operation.operation, operation.payload.clone())
+                    .map(|reference| {
+                        references.push((operation.entityId.as_str(), reference));
+                        committed.push(operation.clone());
+                    })
+            } else { Ok(()) };
+            outcomes.insert(operation.opId.clone(), result);
+        }
+        self.indexMaterializedFiles(&references.iter().map(|(path, reference)| (*path, reference.as_ref())).collect::<Vec<_>>())?;
+        self.syncOperationStore.recordAppliedOperations(&committed).map_err(|error| error.to_string())?;
+        Ok(outcomes)
+    }
+
+    /// Writes one ordinary file without advancing its durable replay or source index.
+    fn materializeFile(&self, storagePath: &str, operation: &str, payload: serde_json::Value) -> Result<Option<RuntimeFileSyncReference>, String> {
+        requireSpaceFile(storagePath)?;
+        if !FileUtils::isPortableFilePath(storagePath) || crate::WorkspaceFileSyncStore::WorkspaceFileSyncStore::manages(storagePath)
+            || crate::PluginStorage::ownsFile(self.storageHost.clone(), storagePath).map_err(|error| error.to_string())? {
+            return Err("File requires its registered synchronization owner".into());
+        }
+        let storageHost = &self.storageHost;
         match operation {
             "upsert" => {
                 let snapshot: RuntimeFileSnapshot = serde_json::from_value(payload).map_err(|e| e.to_string())?;
-                let content = store.readBlob(&snapshot.reference)?;
+                let content = self.readBlob(&snapshot.reference)?;
                 storageHost.writeBytes(storagePath, &content).map_err(|e| e.to_string())?;
                 if let Some(modifiedAt) = snapshot.modifiedAt { storageHost.setModifiedAt(storagePath, modifiedAt).map_err(|e| e.to_string())?; }
                 storageHost.flushFile(storagePath).map_err(|e| e.to_string())?;
-                store.indexMaterializedFile(storagePath, Some(&snapshot.reference))
+                Ok(Some(snapshot.reference))
             }
             "delete" => {
                 if storageHost.exists(storagePath).map_err(|e|e.to_string())? {
                     storageHost.delete(storagePath, false).map_err(|e|e.to_string())?;
                 }
-                store.indexMaterializedFile(storagePath, None)
+                Ok(None)
             }
             other => Err(format!("unsupported runtime file sync operation: {other}")),
         }
     }
 
     /// Returns the content blob required by a transported operation or runtime-file upsert.
-    pub fn requiredBlob(
-        operation: &SyncOperation,
-    ) -> Result<Option<RuntimeFileSyncReference>, String> {
+    pub fn requiredBlob(operation: &SyncOperation) -> Result<Option<RuntimeFileSyncReference>, String> {
         if operation.domain == RUNTIME_FILE_SYNC_DOMAIN && !FileUtils::isPortableFilePath(&operation.entityId) { return Ok(None); }
-        if let Some(reference) = crate::SyncBlobIo::transaction_reference(operation)? {
-            return Ok(Some(reference));
-        }
-        if operation.domain != RUNTIME_FILE_SYNC_DOMAIN {
-            return Ok(None);
+        let reference = crate::SyncBlobIo::transaction_reference(operation)?;
+        if reference.is_some() || operation.domain != RUNTIME_FILE_SYNC_DOMAIN {
+            return Ok(reference);
         }
         if runtimeStorageOwnership(&operation.entityId) != Ok(RuntimeStorageOwnership::Space) { return Ok(None); }
         if operation.entityType != RUNTIME_FILE_SYNC_ENTITY_TYPE {
-            return Err(format!(
-                "unsupported runtime file entity type: {}",
-                operation.entityType
-            ));
+            return Err(format!("unsupported runtime file entity type: {}", operation.entityType));
         }
         match operation.operation.as_str() {
-            "upsert" => serde_json::from_value(operation.payload.clone())
-                .map(Some)
-                .map_err(|error| error.to_string()),
+            "upsert" => RuntimeFileSyncReference::deserialize(&operation.payload).map(Some).map_err(|error| error.to_string()),
             "delete" => Ok(None),
             other => Err(format!("unsupported runtime file sync operation: {other}")),
         }
@@ -379,6 +408,7 @@ impl RuntimeFileSyncStore {
     /// Sends large immutable originals through the existing verified blob transport.
     pub fn prepareTransactionForTransport(&self, mut operation: SyncOperation) -> Result<SyncOperation,String> {
         if crate::SyncBlobIo::transaction_reference(&operation)?.is_none() {
+            operation.payload.sort_all_objects();
             let (hash, size) = crate::Transaction::serialized_digest(&operation)?;
             if size > 32 * 1024 {
                 let reference = self.storeJsonBlobWithDigest(&operation, hash, size)?;
@@ -393,13 +423,9 @@ impl RuntimeFileSyncStore {
         if operation.domain == RUNTIME_FILE_SYNC_DOMAIN && !FileUtils::isPortableFilePath(&operation.entityId) { return Ok(operation); }
         let Some(reference) = crate::SyncBlobIo::transaction_reference(&operation)? else { return Ok(operation); };
         let initialization = operation.operation == "initialize" && operation.entityType == "initialization";
-        if initialization && matches!(operation.domain.as_str(), "chat"|"plugin_storage") { return Ok(operation); }
-        let mut original: SyncOperation = self.readJsonBlob(&reference)?;
-        // Only the tiny transport payload changes. Do not clone the complete transaction to compare headers.
-        let payload = std::mem::replace(&mut original.payload, operation.payload.clone());
-        let matches = original == operation;
-        original.payload = payload;
-        if !matches || (initialization && !crate::Transaction::compaction::Initialization::validate_identity(&original)?) {
+        if initialization && operation.isSqlOwned() { return Ok(operation); }
+        let original: SyncOperation = self.readJsonBlob(&reference)?;
+        if original.with_payload(()) != operation.with_payload(()) || (initialization && !crate::Transaction::compaction::Initialization::validate_identity(&original)?) {
             return Err("Transaction blob differs from its envelope".into());
         }
         Ok(original)
@@ -436,15 +462,9 @@ impl RuntimeFileSyncStore {
     }
 
     /// Verifies and persists one complete content-addressed blob.
-    pub fn writeBlob(
-        &self,
-        reference: &RuntimeFileSyncReference,
-        content: &[u8],
-    ) -> Result<(), String> {
+    pub fn writeBlob(&self, reference: &RuntimeFileSyncReference, content: &[u8]) -> Result<(), String> {
         verifyBlob(reference, content)?;
-        self.storageHost
-            .writeBytes(&self.blobPath(&reference.contentHash)?, content)
-            .map_err(|error| error.to_string())
+        self.storageHost.writeBytes(&self.blobPath(&reference.contentHash)?, content).map_err(|error| error.to_string())
     }
 
     /// Resolves the verified host storage path for one content-addressed blob.
@@ -456,12 +476,8 @@ impl RuntimeFileSyncStore {
 
     /// Persists local bytes and returns their verified content identity.
     pub fn storeBlob(&self, content: &[u8]) -> Result<RuntimeFileSyncReference, String> {
-        let size = i64::try_from(content.len())
-            .map_err(|_| "runtime file size does not fit i64".to_string())?;
-        let reference = RuntimeFileSyncReference {
-            contentHash: contentHash(content),
-            size,
-        };
+        let size = i64::try_from(content.len()).map_err(|_| "runtime file size does not fit i64")?;
+        let reference = RuntimeFileSyncReference { contentHash: contentHash(content), size };
         // Locally captured bytes already define this hash; remote writes still verify their references.
         self.storageHost.writeBytes(&self.blobPath(&reference.contentHash)?, content).map_err(|e|e.to_string())?;
         Ok(reference)
@@ -473,10 +489,24 @@ impl RuntimeFileSyncStore {
         self.storeJsonBlobWithDigest(value,hash,size)
     }
 
-    fn storeJsonBlobWithDigest<T: serde::Serialize>(&self, value: &T, contentHash: String, size: u64) -> Result<RuntimeFileSyncReference, String> {
+    pub(crate) fn storeJsonBlobWithDigest<T: serde::Serialize>(&self, value: &T, contentHash: String, size: u64) -> Result<RuntimeFileSyncReference, String> {
         let reference = RuntimeFileSyncReference { contentHash, size: i64::try_from(size).map_err(|_|"Synchronization blob is too large")? };
-        crate::SyncBlobIo::write_json(self.storageHost.as_ref(), &self.blobStoragePath(&reference)?, value, &reference)?;
+        let path = self.blobStoragePath(&reference)?;
+        if !self.storageHost.exists(&path).map_err(|error| error.to_string())? {
+            crate::SyncBlobIo::write_json(self.storageHost.as_ref(), &path, value, &reference)?;
+        }
         Ok(reference)
+    }
+
+    /// Runs a domain decoder against a verified content-addressed stream.
+    pub(crate) fn decodeBlob<T>(&self, reference: &RuntimeFileSyncReference,
+        decode: impl FnOnce(&mut dyn std::io::Read) -> Result<T, String>) -> Result<T, String> {
+        validateBlobReference(reference)?;
+        let path = self.blobReadPath(&reference.contentHash)?;
+        let mut reader = crate::SyncBlobIo::reader(self.storageHost.as_ref(), &path, reference);
+        let result = decode(&mut reader)?;
+        crate::SyncBlobIo::verify_reader(reader, reference)?;
+        Ok(result)
     }
 
     /// Verifies all source bytes while decoding; only the decoded object and a fixed I/O buffer coexist.
@@ -503,6 +533,7 @@ impl RuntimeFileSyncStore {
 
     /// The durable page intent allows successful file indices to share one SQL commit.
     pub(crate) fn indexMaterializedFiles(&self, files: &[(&str, Option<&RuntimeFileSyncReference>)]) -> Result<(), String> {
+        if files.is_empty() { return Ok(()); }
         let sources = files.iter().map(|(path, reference)| {
             requireSpaceFile(path)?;
             reference.map(|reference| self.storageHost.modifiedAt(path).map(|modified_at|
@@ -604,6 +635,44 @@ mod tests {
         let root = std::env::temp_dir().join(format!("operit-file-sync-{}", uuid::Uuid::new_v4()));
         let host = Arc::new(operit_host_native_storage::NativeRuntimeStorageHost::new(root.join("runtime"), root.join("workspaces")));
         (TestDirectory(root), host)
+    }
+
+    /// A missing blob leaves only that file pending while successful versions survive a retry.
+    #[test]
+    fn ordinary_file_batch_preserves_independent_failure_and_retry() {
+        let (_source_directory, source) = storage();
+        let (_target_directory, target) = storage();
+        let files = RuntimeFileSyncStore::new(source.clone(), RUNTIME_SYNC_DIR_PATH);
+        let first = RUNTIME_WEBSESSION_BROWSER_HISTORY_PATH;
+        let second = operit_util::RuntimeStorageLayout::RUNTIME_WEBSESSION_BROWSER_BOOKMARKS_PATH;
+        files.writeBytes(first, b"first").unwrap();
+        files.writeBytes(second, b"second").unwrap();
+        let source_journal = SyncOperationStore::new(source, RUNTIME_SYNC_DIR_PATH);
+        let operations = source_journal.operationsSince(&SyncClock::empty(), &[], 16).unwrap();
+        let receiver = RuntimeFileSyncStore::new(target.clone(), RUNTIME_SYNC_DIR_PATH);
+        let target_journal = SyncOperationStore::new(target.clone(), RUNTIME_SYNC_DIR_PATH);
+        target_journal.receiveOperations(&operations).unwrap();
+        for operation in &operations {
+            if operation.entityId == first {
+                let reference = RuntimeFileSyncStore::requiredBlob(operation).unwrap().unwrap();
+                receiver.writeBlob(&reference, &files.readBlob(&reference).unwrap()).unwrap();
+            }
+        }
+        let outcomes = receiver.materializeFiles(&operations).unwrap();
+        for operation in &operations {
+            assert_eq!(outcomes[&operation.opId].is_ok(), operation.entityId == first);
+        }
+        assert_eq!(target.readBytes(first).unwrap(), b"first");
+        assert!(!target.exists(second).unwrap());
+        assert_eq!(target_journal.shouldApplyOperations(&operations).unwrap(),
+            operations.iter().map(|operation| operation.entityId != first).collect::<Vec<_>>());
+        for operation in &operations {
+            let reference = RuntimeFileSyncStore::requiredBlob(operation).unwrap().unwrap();
+            receiver.writeBlob(&reference, &files.readBlob(&reference).unwrap()).unwrap();
+        }
+        assert!(receiver.materializeFiles(&operations).unwrap().values().all(Result::is_ok));
+        assert_eq!(target.readBytes(second).unwrap(), b"second");
+        assert!(target_journal.shouldApplyOperations(&operations).unwrap().iter().all(|apply| !apply));
     }
 
     #[test]

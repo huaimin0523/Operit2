@@ -13,7 +13,7 @@ use operit_host_api::HostManager::HostManager;
 use operit_link::{CoreCallRequest, CoreEventStream, CoreWatchRequest};
 use operit_plugin_sdk::javascript::{
     JsEnvironmentOwner, JsExecutionHost, JsToolCallRequest, JsToolCallResult, JsToolCallResultData,
-    JsToolNameResolutionRequest, JsToolPkgIpcCompletion, JsToolPkgIpcRequest,
+    JsToolNameResolutionRequest, JsToolPkgIpcRequest,
     JsToolPkgResourceRequest, JsToolPkgWasmRequest, JsToolPkgWasmResult, ToolPkgConfigScope,
 };
 use operit_plugin_sdk::js_sdk::chat::ChatSendEvent;
@@ -1037,7 +1037,7 @@ impl AIToolHandler {
         request: &ToolCall,
         policy: ToolExecutionPolicy,
     ) -> Result<Vec<ToolResult>, String> {
-        let context = ToolInvocationContext::capture(self.clone());
+        let context = ToolInvocationContext::capture(self.clone()).withPolicy(&policy);
         if matches!(policy, ToolExecutionPolicy::Ai) {
             if let Ok(target) = request.resolveTarget() {
                 if target.name.split_once(':').is_some() {
@@ -1135,6 +1135,14 @@ impl AIToolHandler {
             operit_util::AppLogger::VERBOSE_LEVEL_3,
         );
         let execution = async {
+            if isAiInvocation
+                && self.getToolPermissionSystem().getAiPermissionMode().map_err(|error| error.to_string())?
+                    == AiPermissionMode::Disabled
+            {
+                return Ok(vec![Self::failedInvocation(
+                    tool(), "AI tools are disabled.".to_string(),
+                )]);
+            }
             // Reading admitted executions must not queue behind the package hooks being observed.
             if isAiInvocation && request.name != "package_wait" {
                 let interception = self.checkToolInterception(tool()).await?;
@@ -1514,7 +1522,9 @@ impl JsExecutionHost for AIToolHandler {
         }
         // Device selection changes transport only, never the direct SDK admission policy.
         if request.device.is_some() {
-            return self.runtimeSupport().executeDeviceTool(request);
+            let context = ToolInvocationContext::capture(self.clone());
+            let support = self.runtimeSupport();
+            return Box::pin(async move { context.scope(async { support.executeDeviceTool(request).await }).await });
         }
         if let Err(error) = self.admitTlsProfile(request.parameters.get("tls_profile")) {
             return Box::pin(async move {
@@ -2046,51 +2056,13 @@ impl JsExecutionHost for AIToolHandler {
         crate::tools::ToolJsRuntime::resolveJsToolName(self, request)
     }
 
-    /// Submits one ToolPkg IPC request to the host scheduler.
-    fn invoke_toolpkg_ipc_async(
+    /// Executes IPC in the selected package runtime under the caller's Host task.
+    fn invoke_toolpkg_ipc(
         &self,
         request: JsToolPkgIpcRequest,
-        completion: JsToolPkgIpcCompletion,
-    ) -> Result<(), String> {
-        let packageTarget = request.package_target.clone();
-        let channel = request.channel.clone();
-        let targetContextKey = request.target_context_key.clone().unwrap_or_default();
-        let targetRuntime = request.target_runtime.clone().unwrap_or_default();
+    ) -> operit_plugin_sdk::javascript::JsExecutionFuture<Result<Value, String>> {
         let toolHandler = self.clone();
-        let scheduler = self
-            .getContext()
-            .hostRuntimeTaskSchedulerHost
-            .clone()
-            .ok_or_else(|| {
-                "HostRuntimeTaskSchedulerHost is required for ToolPkg IPC".to_string()
-            })?;
-        scheduler
-            .scheduleHostRuntimeAsyncTask(
-                "operit-toolpkg-ipc",
-                Box::new(move || {
-                    Box::pin(async move {
-                        let result =
-                            crate::tools::ToolJsRuntime::invokeToolPkgIpc(&toolHandler, request)
-                                .await;
-                        if let Err(error) = &result {
-                            ChainLogger::error(
-                                TOOL_CHAIN,
-                                "toolpkg.ipc.target_finish",
-                                &[
-                                    ("package", packageTarget),
-                                    ("channel", channel),
-                                    ("targetContext", targetContextKey),
-                                    ("targetRuntime", targetRuntime),
-                                    ("outcome", "error".to_string()),
-                                    ("error", error.clone()),
-                                ],
-                            );
-                        }
-                        completion(result);
-                    })
-                }),
-            )
-            .map_err(|error| error.to_string())
+        Box::pin(async move { crate::tools::ToolJsRuntime::invokeToolPkgIpc(&toolHandler, request).await })
     }
 
     /// Resolves the package installation and delegates the Binding decision to the Rust route runtime.
@@ -2939,6 +2911,63 @@ mod tests {
         AITool { name: name.into(), parameters: parameters.iter().map(|(name, value)| ToolParameter {
             name: (*name).into(), value: (*value).into(),
         }).collect() }
+    }
+
+    /// Restricts AI file mutations across scheduling while allowing independent user calls.
+    #[tokio::test]
+    async fn file_protection_applies_only_to_ai_origin() {
+        use crate::tools::defaultTool::standard::StandardFileSystemTools::{FileSystemToolExecutor, FileSystemToolOperation};
+        operit_host_api::HostManager::setDefaultHostJavaScriptRuntimeHost(Arc::new(
+            operit_host_native_scheduler::NativeHostJavaScriptRuntimeHost::new(),
+        ));
+        PipelineFixture::configure_package_scheduler();
+        let fixture = TransferFixture::new();
+        let files = &fixture.files;
+        let storage = Arc::new(operit_host_native_storage::NativeRuntimeStorageHost::new(
+            fixture.root.join("runtime"), fixture.root.join("workspaces"),
+        ));
+        let mut handler = AIToolHandler::new(HostManager {
+            runtimeStorageHost: Some(storage),
+            hostRuntimeTaskSchedulerHost: Some(operit_host_api::HostManager::defaultHostRuntimeTaskSchedulerHost()),
+            ..Default::default()
+        }, ToolRuntimeDependencies::new(Arc::new(UnusedRuntimeSupport { package_assets: None }),
+            Arc::new(operit_js_bridge::javascript::JsExecutionProvider::HostJsExecutionProvider::new())));
+        handler.registerBuiltinTool(BuiltinToolName::WriteFile, RegisteredToolExecutor::Asynchronous(Box::new(FileSystemToolExecutor {
+            tools: fixture.tools.clone(), operation: FileSystemToolOperation::WriteFile,
+        })), ToolRegistrationVisibility::PUBLIC);
+        let path = operit_vfs::VfsPath::runtimeDataPath(
+            operit_util::RuntimeStorageLayout::RUNTIME_SYNC_LOCAL_DEVICE_ID_PATH,
+        ).unwrap();
+        files.writeFile(&path, "original", false).unwrap();
+        let request = ToolCall::from(&transfer_call("write_file", &[("path", &path), ("content", "updated")]));
+        let nested = ToolInvocationContext::capture(handler.clone()).withPolicy(&ToolExecutionPolicy::Ai);
+        let denied = nested.clone().scope(handler.executeToolInvocation(&request, ToolExecutionPolicy::Direct)).await.unwrap();
+        assert!(!denied[0].success, "AI origin must retain protection without permission preflight");
+        assert_eq!(files.readFile(&path).unwrap(), "original");
+        let captured = nested.scope(async { handler.capture_tool_invocation_host() }).await;
+        let denied = captured.execute_tool_call(JsToolCallRequest {
+            tool_type: "default".into(), tool_name: request.name.clone(),
+            parameters: request.parameters.clone(), device: None,
+        }).await;
+        assert!(!denied.success, "Nested plugin calls must retain AI origin");
+        assert_eq!(files.readFile(&path).unwrap(), "original");
+        drop(captured);
+        for (method, allowed) in [("execute_ai", false), ("execute", true)] {
+            let mut stream = crate::tools::DeviceTools::DeviceToolService::open(&handler, CoreWatchRequest {
+                requestId: operit_link::CoreRequestId(method.into()),
+                target: crate::tools::DeviceTools::DEVICE_TOOL_TARGET.into(), propertyName: method.into(),
+                args: operit_link::toCoreValue(JsToolCallRequest { tool_type: "default".into(),
+                    tool_name: request.name.clone(), parameters: request.parameters.clone(), device: None }).unwrap(),
+            }, "peer".into()).unwrap();
+            let reply: JsToolCallResult = operit_link::fromCoreValue(stream.recv().await.unwrap().value).unwrap();
+            assert_eq!(reply.success, allowed, "{method}: {:?}", reply.error);
+            assert_eq!(files.readFile(&path).unwrap(), if allowed { "updated" } else { "original" });
+        }
+        let allowed = handler.executeToolInvocation(&request, ToolExecutionPolicy::Direct).await.unwrap();
+        assert!(allowed[0].success, "{:?}", allowed[0].error);
+        assert_eq!(files.readFile(&path).unwrap(), "updated");
+        files.writeFile(&path, "application", false).unwrap();
+        assert_eq!(files.readFile(&path).unwrap(), "application");
     }
 
     /// Routes both HEIF extensions through model image registration and host OCR.
@@ -3913,7 +3942,7 @@ mod tests {
         let invocations = (0..3).map(|index| crate::ToolExecutionManager::ToolInvocation {
             tool: AITool { name: "pipeline_probe".into(), parameters: vec![ToolParameter {
                 name: "index".into(), value: index.to_string(),
-            }] }, rawText: String::new(), responseLocation: (0, 0),
+            }] }, callId: "test-call".into(), partId: "test-part".into(),
         }).collect::<Vec<_>>();
         let mut batch = Box::pin(ToolExecutionManager::executeInvocations(
             &invocations, &mut fixture.handler, None, Some("chat".into()), None,
@@ -3969,7 +3998,7 @@ mod tests {
                 ToolParameter { name: "tool_name".into(), value: "fixture:ordered".into() },
                 ToolParameter { name: "params".into(), value: json!({"label": label}).to_string() },
                 ToolParameter { name: "timeout_ms".into(), value: timeout.into() },
-            ] }, rawText: String::new(), responseLocation: (0, 0),
+            ] }, callId: "test-call".into(), partId: "test-part".into(),
         };
         let first = hostTimeout(5_000, ToolExecutionManager::executeInvocations(
             &[invocation("a0", "0"), invocation("a1", "20000")], &fixture.handler,
@@ -3989,7 +4018,7 @@ mod tests {
         let wait = crate::ToolExecutionManager::ToolInvocation {
             tool: AITool { name: "package_wait".into(), parameters: vec![ToolParameter {
                 name: "execution_id".into(), value: running["execution_id"].as_str().unwrap().into(),
-            }] }, rawText: String::new(), responseLocation: (0, 0),
+            }] }, callId: "test-call".into(), partId: "test-part".into(),
         };
         let finalBatch = hostTimeout(5_000, ToolExecutionManager::executeInvocations(
             &[wait], &fixture.handler,
@@ -4105,7 +4134,7 @@ mod tests {
         let invocations = |group: &str| (0..2).map(|index| crate::ToolExecutionManager::ToolInvocation {
             tool: AITool { name: "parallel_probe:run".into(), parameters: vec![ToolParameter {
                 name: "label".into(), value: format!("{group}{index}"),
-            }] }, rawText: String::new(), responseLocation: (0, 0),
+            }] }, callId: "test-call".into(), partId: "test-part".into(),
         }).collect::<Vec<_>>();
         let first = invocations("a");
         let second = invocations("b");
@@ -4629,8 +4658,8 @@ mod tests {
                             ToolParameter { name: "params".into(), value: params },
                         ],
                     },
-                    rawText: String::new(),
-                    responseLocation: (0, 0),
+                    callId: "test-call".into(),
+                    partId: "test-part".into(),
                 }
             }).collect::<Vec<_>>();
             let batch = ToolExecutionManager::executeInvocations(
@@ -4645,8 +4674,8 @@ mod tests {
                 let error = result.error.as_deref().unwrap();
                 assert!(error.starts_with("Invalid tool invocation:"), "{error}");
             }
-            assert!(batch.message.contains("status=\"error\""));
-            assert!(batch.message.contains("Invalid tool invocation:"));
+            assert_eq!(batch.parts[0].attributes["status"], "error");
+            assert!(batch.parts[0].content.contains("Invalid tool invocation:"));
             assert!(batch.results[2].success);
             let result: Value = serde_json::from_str(&batch.results[2].result.toString()).unwrap();
             assert_eq!(result["parameters"]["command"], command);

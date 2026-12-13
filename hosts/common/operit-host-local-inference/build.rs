@@ -88,12 +88,27 @@ fn main() {
                     "CMAKE_TOOLCHAIN_FILE",
                     sdk.join("build/cmake/ohos.toolchain.cmake"),
                 )
+                // Use one explicit libc++ directory across OHOS SDK layouts.
+                .cxxflag("-nostdinc++")
                 .define(
                     "CMAKE_CXX_STANDARD_INCLUDE_DIRECTORIES",
                     sdk.join("llvm/include/c++/v1"),
                 )
                 .define("OHOS_ARCH", abi)
                 .define("OHOS_STL", "c++_static");
+        } else if os == "windows" && target_env == "msvc" && arch == "aarch64" {
+            // ggml requires Clang to select an ARM baseline independent of the build CPU.
+            config
+                .generator("Ninja")
+                .define("CMAKE_C_COMPILER", "clang-cl")
+                .define("CMAKE_CXX_COMPILER", "clang-cl")
+                .define("CMAKE_ASM_COMPILER", "clang-cl")
+                .define("CMAKE_C_COMPILER_TARGET", "aarch64-pc-windows-msvc")
+                .define("CMAKE_CXX_COMPILER_TARGET", "aarch64-pc-windows-msvc")
+                .define("CMAKE_ASM_COMPILER_TARGET", "aarch64-pc-windows-msvc")
+                .define("GGML_CPU_ARM_ARCH", "armv8-a")
+                // MNN's pinned KleidiAI kernels use assembler macros unsupported by COFF.
+                .define("MNN_KLEIDIAI", "OFF");
         }
         let windows = os == "windows";
         let shared = windows || os == "android" || target_env == "ohos";
@@ -125,7 +140,7 @@ fn main() {
         let build = output.join("build");
         let mut names = vec!["operit_local_llm"];
         if !shared {
-            if llama { names.extend(["llama", "ggml", "ggml-cpu", "ggml-base"]); }
+            if llama || mnn { names.extend(["llama-common", "llama-common-base", "cpp-httplib", "llama", "ggml", "ggml-cpu", "ggml-base"]); }
             if mnn { names.push("MNN"); }
         }
         /// Locates one exact native library filename in CMake's target output.

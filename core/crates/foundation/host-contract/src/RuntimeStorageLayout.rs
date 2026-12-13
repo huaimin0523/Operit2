@@ -93,12 +93,19 @@ pub const SECURE_ROOT_PATH_PREFIX: &str = "secure/";
 pub const VFS_WORKSPACE_ROOT: &str = "/operitapp/workspaces";
 pub const VFS_OUTPUT_ROOT: &str = "/operitapp/outputs";
 pub const VFS_RUNTIME_ROOT: &str = "/operitapp/data";
+/// Owns persistent local project files separately from replicated workspace bodies.
+pub const LOCAL_WORKSPACES: RuntimeStoragePathDefinition = RuntimeStoragePathDefinition::tree(
+    "runtime/data/local_workspaces", RuntimeStorageOwnership::CoreNode,
+);
+pub const LOCAL_WORKSPACES_DIR_PATH: &str = LOCAL_WORKSPACES.path;
+pub const VFS_LOCAL_WORKSPACES_ROOT: &str = "/operitapp/data/data/local_workspaces";
 pub const MANAGED_FILE_ROOTS: [(&str, &str); 3] = [
     (VFS_WORKSPACE_ROOT, WORKSPACE_DIR_PATH),
     (VFS_OUTPUT_ROOT, RUNTIME_CHAT_OUTPUTS_DIR_PATH),
     ("/operitapp/data/data/chat_attachments", LEGACY_CHAT_ATTACHMENTS_DIR_PATH),
 ];
 
+pub const RUNTIME_CONFIG_DIR_PATH: &str = "runtime/config";
 pub const CONFIG_PREFERENCES_DIR_PATH: &str = "runtime/config/preferences";
 
 pub const DATA_MEMORY_CHARACTERS_USER_MARKDOWN: RuntimeStoragePathDefinition =
@@ -121,6 +128,7 @@ pub const RUNTIME_USER_ASSETS: RuntimeStoragePathDefinition =
     RuntimeStoragePathDefinition::tree("runtime/data/user_assets", RuntimeStorageOwnership::Space);
 pub const RUNTIME_USER_ASSETS_DIR_PATH: &str = RUNTIME_USER_ASSETS.path;
 pub const RUNTIME_THEME_ASSETS_DIR_PATH: &str = "runtime/data/user_assets/theme";
+pub const RUNTIME_SPACE_DIR_PATH: &str = "runtime/space";
 pub const RUNTIME_SPACE_MEMBERS: RuntimeStoragePathDefinition =
     RuntimeStoragePathDefinition::tree("runtime/space/members", RuntimeStorageOwnership::Space);
 pub const RUNTIME_SPACE_MEMBERS_DIR_PATH: &str = RUNTIME_SPACE_MEMBERS.path;
@@ -156,6 +164,7 @@ pub const RUNTIME_COMPOSE_DSL_WEBVIEW_FILES: RuntimeStoragePathDefinition =
         RuntimeStorageOwnership::Ephemeral,
     );
 pub const RUNTIME_COMPOSE_DSL_WEBVIEW_FILES_DIR_PATH: &str = RUNTIME_COMPOSE_DSL_WEBVIEW_FILES.path;
+pub const RUNTIME_LINK_ACCESS_DIR_PATH: &str = "runtime/link_access";
 pub const RUNTIME_LINK_ACCESS_IDENTITY: RuntimeStoragePathDefinition =
     RuntimeStoragePathDefinition::exact(
         "runtime/link_access/identity.preferences.json",
@@ -249,6 +258,7 @@ pub const RUNTIME_SPACE_APPROVAL_STATE_PATHS: &[&str] = &[
     RUNTIME_SPACE_MERGE_REVIEW_RESULTS_PATH,
 ];
 
+pub const RUNTIME_LINK_DIR_PATH: &str = "runtime/link";
 pub const CLIENT_RUNTIME_BOOTSTRAP: RuntimeStoragePathDefinition =
     RuntimeStoragePathDefinition::exact(
         "runtime/link/local_runtime_storage.json",
@@ -364,6 +374,8 @@ pub const LEGACY_CHAT_ATTACHMENTS_DIR_PATH: &str = LEGACY_CHAT_ATTACHMENTS.path;
 pub const RUNTIME_SYNC: RuntimeStoragePathDefinition =
     RuntimeStoragePathDefinition::tree("runtime/sync", RuntimeStorageOwnership::CoreNode);
 pub const RUNTIME_SYNC_DIR_PATH: &str = RUNTIME_SYNC.path;
+/// Node-local sync journal identity; portable snapshots must never carry it to another device.
+pub const RUNTIME_SYNC_LOCAL_DEVICE_ID_PATH: &str = "runtime/sync/local_device_id";
 pub const RUNTIME_SYNC_PREFERENCE_LAYOUT_PATH: &str = "runtime/sync/preference_layout.preferences.json";
 pub const RUNTIME_SYNC_PREFERENCES_PAYLOADS_DIR_PATH: &str = "runtime/sync/preferences_payloads";
 pub const RUNTIME_MODEL_CONNECTION_TEST_CACHE_DIR_PATH: &str =
@@ -511,8 +523,21 @@ pub const DATABASE_BACKUP_SETTINGS_PREFERENCES_PATH: &str =
     "runtime/config/preferences/database_backup_settings.preferences.json";
 pub const PERSONA_CARD_CHAT_HISTORY_PREFERENCES_PATH: &str =
     "runtime/config/preferences/persona_card_chat_history.preferences.json";
+pub const RUNTIME_STATE_DIR_PATH: &str = "runtime/state";
 pub const CURRENT_CHAT_ID_PREFERENCES_PATH: &str = "runtime/state/current_chat_id.preferences.json";
+pub const RUNTIME_DATABASE_DIR_PATH: &str = "runtime/data/database";
 pub const SQLITE_DATABASE_PATH: &str = "runtime/data/database/operit2.sqlite";
+
+/// Internal storage trees that general file tools must never mutate.
+pub const FILE_TOOL_PROTECTED_DIR_PATHS: &[&str] = &[
+    RUNTIME_CONFIG_DIR_PATH,
+    RUNTIME_SYNC_DIR_PATH,
+    RUNTIME_SPACE_DIR_PATH,
+    RUNTIME_LINK_ACCESS_DIR_PATH,
+    RUNTIME_LINK_DIR_PATH,
+    RUNTIME_STATE_DIR_PATH,
+    RUNTIME_DATABASE_DIR_PATH,
+];
 pub const MCP_CONFIG_PATH: &str = "runtime/extensions/device/mcp/mcp_config.json";
 pub const MCP_SERVER_STATUS_PATH: &str = "runtime/extensions/device/mcp/server_status.json";
 pub const OPERIT1_SNAPSHOT_SQLITE_INSPECTION_PATH: &str =
@@ -557,6 +582,9 @@ pub const RUNTIME_STORAGE_PATH_DEFINITIONS: &[RuntimeStoragePathDefinition] = &[
     RUNTIME_SPACE_DOCTOR_COUNTERS,
     TERMINAL_PROFILES,
     TERMINAL_ROOTFS,
+    LOCAL_WORKSPACES,
+    // Preserve ownership of files created by the earlier local-workspace layout.
+    RuntimeStoragePathDefinition::tree("runtime/local_workspaces", RuntimeStorageOwnership::CoreNode),
     RuntimeStoragePathDefinition::exact(CURRENT_CHAT_ID_PREFERENCES_PATH, RuntimeStorageOwnership::CoreNode),
     CLIENT_RUNTIME_BOOTSTRAP,
     RUNTIME_APPLICATION_ZOOM,

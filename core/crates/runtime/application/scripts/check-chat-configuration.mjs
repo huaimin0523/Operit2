@@ -62,12 +62,13 @@ verify(!/chat\.configuration\.binding|readBinding|writeBinding|deleteBinding/.te
 verify(/invokeToolPkgPublicApi/.test(support) && !/SoftwareSettings\.exec|execCore|callDependency/.test(support), "Typed native invocations must use the authenticated existing public API bridge");
 const create = section(history, "async fn createChatDraft(", "/// Opens a real history and marks");
 verify((create.match(/ChatConfigurationApi::ready\(/g) ?? []).length === 1, "Creation must retain exactly one configuration owner");
-verify(/ToolPkgChatLifecycleHookBridge::snapshot\(\)\.await\?/.test(create), "Creation must await the ready lifecycle snapshot");
+verify(/ToolPkgChatLifecycleHookBridge::snapshot\(&service\.tool_handler\)\.await\?/.test(create), "Creation must await the ready lifecycle snapshot");
 verify(create.indexOf("dispatchBeforeCreate") < create.indexOf("resolveDraft") && create.indexOf("resolveDraft") < create.indexOf("commitChatDraft"), "Creation must complete hook and draft resolve before committing any record");
 verify(create.indexOf("commitChatDraft") < create.lastIndexOf("publishChatConfiguration"), "Creation cannot publish before atomic commit");
 verify(/sourceChatId: sourceChatId\.clone\(\)/.test(create) && /sourceMessageTimestamp/.test(create), "Lifecycle must receive genuine explicit source and branch point");
 verify(!/inheritGroup|\.selection\b|contextKey\.(?:split|strip_prefix|starts_with)/.test(create), "Core must not interpret plugin inheritance markers");
-verify(/existingConfiguration\.contextKey == configuration\.contextKey/.test(create) && /current\.workspaceId == draft\.workspaceId/.test(create) && /hasUserMessage/.test(create), "Empty-chat reuse must compare provider-resolved opaque context identity and workspace");
+verify(!/reuseEmptyChat|return Ok\(currentId\)|existingConfiguration\.contextKey/.test(history), "Creation must never return an old empty conversation identity");
+verify(/emptyChatDraftIds/.test(create) && /self\.deleteChatHistory\(service, obsoleteId\)\.await\?/.test(create), "Obsolete drafts must pass through the canonical owner and synced deletion lifecycle");
 verify(/for \(initial of configuration/.test(create) || /for initial in &configuration\.initialMessages/.test(create), "Creation must persist exactly the ordered initialMessages explicitly declared by the plugin");
 verify(/if let Some\(participantId\) = &initial\.participantId/.test(create) && /opening\.pluginExtensions\.insert/.test(create) && !/storeSnapshot|messageExtension|executionData/.test(create), "Opening messages persist author identity without execution configuration");
 verify(!/profile\.openingStatement|participants\.first|configuration\.profile/.test(create), "Core must not infer opening statements or select an execution participant during draft display");
@@ -93,7 +94,7 @@ verify(!/chatConfigurationsFlow|\.resolve\(/.test(recordOpen) && /requireChatExi
 const coreStartup = section(core, "pub fn initializeChatConfiguration(", "fn syncTokenStatisticsForCurrentChat(");
 verify(/self\.chatHistoryDelegate\.initialize\(\)/.test(coreStartup) && !/enhancedAiService|initialize\([^)]*\)\.await/.test(coreStartup), "Core startup must call the synchronous history initializer without an AI runtime");
 verify(/std::future::ready\(self\.initializeChatHistory\(\)\)/.test(coreStartup), "The public initialization future must retain the synchronous history result");
-verify(/if let Some\(result\) = &self\.chatConfigurationInitialization/.test(coreStartup) && /Some\(result\.clone\(\)\)/.test(coreStartup), "Startup must retain its actual success or storage error without retry or error masking");
+verify(/if self\.initialized\s*\{\s*return Ok\(\(\)\);/.test(coreStartup) && /self\.chatHistoryDelegate\.initialize\(\)\?;\s*self\.initialized = true;/.test(coreStartup), "Startup must retain successful initialization and leave storage errors retryable");
 for (const [start, end] of [["pub async fn switchChat(", "pub async fn switchChatLocal("], ["pub async fn switchChatLocal(", "/// Resolves and publishes only generic display identity"]]) {
   const navigation = section(core, start, end);
   verify(/openChatHistory/.test(navigation) && !/enhancedAiService|switchConfiguredChat|\.resolve\(/.test(navigation), "Both public history switch routes must work without configuration or an AI runtime");

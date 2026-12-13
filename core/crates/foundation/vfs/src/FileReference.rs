@@ -74,6 +74,13 @@ impl VfsPath {
     pub fn workspaceCollectionPath() -> &'static str {
         PathMapper::workspaceCollectionPath()
     }
+    /// Tags internal folder addresses by their declared storage namespace, retaining node ownership.
+    pub fn workspaceFolderSharing(address: &str) -> Option<bool> {
+        let path = Self::splitNodePath(address).map_or(address, |(_, path)| path);
+        [(Self::workspaceCollectionPath(), true), (operit_host_contract::RuntimeStorageLayout::VFS_LOCAL_WORKSPACES_ROOT, false)]
+            .into_iter().find_map(|(root, shared)| Self::relativePath(root, path).ok().flatten()
+                .filter(|relative| !relative.is_empty()).map(|_| shared))
+    }
     /// Creates a virtual workspace address from its validated identifier.
     pub fn workspacePath(id: &str) -> Result<String, String> {
         PathMapper::workspacePath(id)
@@ -230,7 +237,11 @@ impl FileTarget for FileReference {
 
     /// Exposes native paths only to platform operations that require native interoperation.
     fn nativePath(&self) -> HostResult<String> {
-        FileSource::nativePath(self)
+        self.filesystem
+            .resolveWritePath(self.path.as_str())
+            .map_err(HostError::new)?
+            .nativePath()
+            .map_err(HostError::new)
     }
 }
 
@@ -406,9 +417,11 @@ mod tests {
             grepCode(request: GrepCodeRequest) -> GrepCodeResult;
             zipFiles(source: &str, target: &str) -> ();
             unzipFiles(source: &str, target: &str) -> ();
-            openFile(path: &str) -> ();
-            shareFile(path: &str, title: &str) -> ();
         }
+        /// Rejects file presentation outside the resource capability test.
+        async fn openFile(&self, _: &str) -> HostResult<()> { unreachable!() }
+        /// Rejects sharing outside the resource capability test.
+        async fn shareFile(&self, _: &str, _: &str) -> HostResult<()> { unreachable!() }
     }
 
     /// Resource-backed reads must work without requiring a native location.

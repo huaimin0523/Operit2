@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
 use operit_host_api::HostEnvironmentDescriptor;
+use operit_tools::tools::ToolPermissionSystem::AiPermissionMode;
 /// Describes a workspace by its portable public identity only.
 #[derive(Clone, Debug)]
 pub struct WorkspacePathMapping {
@@ -150,7 +151,7 @@ pub struct SystemPromptOptions {
     pub terminal_path_mappings: Vec<TerminalPathMapping>,
     pub saf_bookmark_names: Vec<String>,
     pub use_english: bool,
-    pub enable_tools: bool,
+    pub permission_mode: AiPermissionMode,
     pub has_image_recognition: bool,
     pub chat_model_has_direct_image: bool,
     pub has_audio_recognition: bool,
@@ -181,7 +182,7 @@ impl Default for SystemPromptOptions {
             terminal_path_mappings: Vec::new(),
             saf_bookmark_names: Vec::new(),
             use_english: false,
-            enable_tools: true,
+            permission_mode: AiPermissionMode::WorkspaceWrite,
             has_image_recognition: false,
             chat_model_has_direct_image: false,
             has_audio_recognition: false,
@@ -223,7 +224,8 @@ impl SystemPromptConfig {
         prompt_hooks: &PromptHookRegistry,
         options: SystemPromptOptions,
     ) -> Result<String, String> {
-        let package_system_visible = options.enable_tools
+        let tools_enabled = options.permission_mode != AiPermissionMode::Disabled;
+        let package_system_visible = tools_enabled
             && options
                 .tool_visibility
                 .get("use_package")
@@ -278,16 +280,16 @@ impl SystemPromptConfig {
         let mut prompt = template_to_use
             .replace(
                 "ACTIVE_PACKAGES_SECTION",
-                if options.enable_tools {
+                if tools_enabled {
                     &packages_section
                 } else {
                     ""
                 },
             )
-            .replace("WORKSPACE_GUIDELINES_SECTION", &workspace_guidelines);
+            .replace("WORKSPACE_GUIDELINES_SECTION", if tools_enabled { &workspace_guidelines } else { "" });
 
         let available_tools =
-            if options.use_tool_call_api {
+            if !tools_enabled || options.use_tool_call_api {
                 String::new()
             } else if options.use_english {
                 SystemToolPrompts::generateToolsPromptEnForHost(
@@ -323,7 +325,7 @@ impl SystemPromptConfig {
                 .await?
             };
 
-        if options.enable_tools {
+        if tools_enabled {
             if options.use_tool_call_api {
                 let package_guidelines = if options.use_english {
                     PACKAGE_SYSTEM_GUIDELINES_TOOL_CALL_EN
@@ -375,7 +377,7 @@ impl SystemPromptConfig {
                 .replace("AVAILABLE_TOOLS_SECTION", "")
                 .replace(&workspace_guidelines, "");
         }
-        if options.enable_tools {
+        if tools_enabled {
             prompt.push_str("\n\n");
             prompt.push_str(getAttachmentGuidelines(options.use_english));
             prompt.push_str("\n\n");
@@ -391,74 +393,38 @@ impl SystemPromptConfig {
         prompt_hooks: std::sync::Arc<PromptHookRegistry>,
         options: SystemPromptWithCustomOptions,
     ) -> Result<String, String> {
+        let tools_enabled = options.base.permission_mode != AiPermissionMode::Disabled;
         let mut metadata = HashMap::from([
-            (
-                "workspacePath".to_string(),
-                json!(options.base.workspace_path),
-            ),
-            ("outputPath".to_string(), json!(options.base.output_path)),
-            (
-                "workspaceFolders".to_string(),
-                json!(options.base.workspace_folders),
-            ),
-            (
-                "workspacePathMappings".to_string(),
-                json!(options
-                    .base
-                    .workspace_path_mappings
-                    .iter()
-                    .map(|mapping| json!({
-                        "vfsPath": mapping.vfsPath,
-                    }))
-                    .collect::<Vec<_>>()),
-            ),
-            (
-                "hostEnvironment".to_string(),
-                json!(options.base.host_environment.id.clone()),
-            ),
-            (
-                "safBookmarkNames".to_string(),
-                json!(options.base.saf_bookmark_names),
-            ),
-            (
-                "customIntroPrompt".to_string(),
-                json!(options.custom_intro_prompt),
-            ),
-            ("enableTools".to_string(), json!(options.base.enable_tools)),
-            (
-                "hasImageRecognition".to_string(),
-                json!(options.base.has_image_recognition),
-            ),
-            (
-                "chatModelHasDirectImage".to_string(),
-                json!(options.base.chat_model_has_direct_image),
-            ),
-            (
-                "hasAudioRecognition".to_string(),
-                json!(options.base.has_audio_recognition),
-            ),
-            (
-                "hasVideoRecognition".to_string(),
-                json!(options.base.has_video_recognition),
-            ),
-            (
-                "chatModelHasDirectAudio".to_string(),
-                json!(options.base.chat_model_has_direct_audio),
-            ),
-            (
-                "chatModelHasDirectVideo".to_string(),
-                json!(options.base.chat_model_has_direct_video),
-            ),
-            (
-                "useToolCallApi".to_string(),
-                json!(options.base.use_tool_call_api),
-            ),
-            (
-                "toolVisibility".to_string(),
-                json!(options.base.tool_visibility),
-            ),
+            ("customIntroPrompt".to_string(), json!(options.custom_intro_prompt)),
+            ("hasImageRecognition".to_string(), json!(options.base.has_image_recognition)),
+            ("chatModelHasDirectImage".to_string(), json!(options.base.chat_model_has_direct_image)),
+            ("hasAudioRecognition".to_string(), json!(options.base.has_audio_recognition)),
+            ("hasVideoRecognition".to_string(), json!(options.base.has_video_recognition)),
+            ("chatModelHasDirectAudio".to_string(), json!(options.base.chat_model_has_direct_audio)),
+            ("chatModelHasDirectVideo".to_string(), json!(options.base.chat_model_has_direct_video)),
         ]);
+        if tools_enabled {
+            metadata.extend(HashMap::from([
+                ("workspacePath".to_string(), json!(options.base.workspace_path)),
+                ("outputPath".to_string(), json!(options.base.output_path)),
+                ("workspaceFolders".to_string(), json!(options.base.workspace_folders)),
+                ("workspacePathMappings".to_string(), json!(options.base.workspace_path_mappings.iter().map(|mapping| json!({
+                    "vfsPath": mapping.vfsPath,
+                })).collect::<Vec<_>>())),
+                ("hostEnvironment".to_string(), json!(options.base.host_environment.id)),
+                ("safBookmarkNames".to_string(), json!(options.base.saf_bookmark_names)),
+                ("useToolCallApi".to_string(), json!(options.base.use_tool_call_api)),
+                ("toolVisibility".to_string(), json!(options.base.tool_visibility)),
+            ]));
+        }
         metadata.extend(options.base.hook_metadata.clone());
+        if !tools_enabled {
+            metadata.retain(|key, _| !matches!(key.as_str(),
+                "workspacePath" | "outputPath" | "workspaceFolders" | "workspacePathMappings"
+                    | "tools" | "availableTools" | "available_tools" | "useToolCallApi"
+                    | "toolVisibility" | "safBookmarkNames" | "toolsEnabled"
+            ));
+        }
 
         let before_context = prompt_hooks
             .dispatchSystemPromptComposeHooks(PromptHookContext {
@@ -543,9 +509,9 @@ fn getAttachmentGuidelines(use_english: bool) -> &'static str {
 fn getFileSyncGuidelines(use_english: bool, has_workspace: bool) -> String {
     if !has_workspace {
         return if use_english {
-            "FILE SYNC: Small conversation outputs sync on demand after this device opts in; limits follow `.operit/sync.json`. Keep outputs small; do not install dependencies, clone repositories, build or download bulk data here. For project work, ask the user to create/bind a workspace and mount a local project folder first.".into()
+            "FILE SYNC: Small conversation outputs sync on demand after this device opts in; limits follow `.operit/sync.json`. Keep outputs small; do not install dependencies, clone repositories, build or download bulk data here. For project work, ask the user to create/bind a workspace with a non-shared internal folder or a mounted local project folder first.".into()
         } else {
-            "文件同步：小型对话产出在本机确认后按需同步，限额见 `.operit/sync.json`。保持产出轻量；禁止在此安装依赖、克隆仓库、编译或下载批量数据。项目任务须先引导用户创建或绑定工作区，并挂载本地项目文件夹。".into()
+            "文件同步：小型对话产出在本机确认后按需同步，限额见 `.operit/sync.json`。保持产出轻量；禁止在此安装依赖、克隆仓库、编译或下载批量数据。项目任务须先引导用户创建或绑定工作区，使用非共享工作区或挂载本地项目文件夹。".into()
         };
     }
     let example = serde_json::to_string_pretty(&operit_store::FileSyncPolicy::FileSyncPolicy::default())
@@ -582,9 +548,9 @@ fn getWorkspaceGuidelines(
 ) -> String {
     let Some(workspace_path) = workspace_path.filter(|p| !p.trim().is_empty()) else {
         let text = if use_english {
-            "CONVERSATION OUTPUT DIRECTORY:\n- No workspace is bound. `.` is the conversation output area. Keep it lightweight: documents, images and small standalone scripts only.\n- For a large project, repository, multi-file application or task requiring dependencies/builds, decline to create or run it here. Explicitly guide the user to create or select a workspace, bind this chat to it, then mount a local project folder. Small one-off outputs can proceed immediately.\n- File tools and terminal sessions start from `.`. Use relative paths for attachments, outputs and Markdown links."
+            "CONVERSATION OUTPUT DIRECTORY:\n- No workspace is bound. `.` is the conversation output area. Keep it lightweight: documents, images and small standalone scripts only.\n- For a large project, repository, multi-file application or task requiring dependencies/builds, decline to create or run it here. Explicitly guide the user to create or select a workspace, bind this chat to it, then use or create a non-shared workspace, or mount a local project folder. Small one-off outputs can proceed immediately.\n- File tools and terminal sessions start from `.`. Use relative paths for attachments, outputs and Markdown links."
         } else {
-            "对话产出目录：\n- 当前未绑定工作区；`.` 是对话产出区域。保持轻量，只存放文档、图片和小型独立脚本。\n- 对于大项目、代码仓库、多文件应用或需要安装依赖、编译的任务，拒绝在此创建或执行，并明确引导用户创建或选择工作区、将当前聊天绑定到该工作区，再挂载本地项目文件夹。小型一次性产出可直接完成。\n- 文件工具与终端从 `.` 开始，附件、产出及 Markdown 引用使用相对路径。"
+            "对话产出目录：\n- 当前未绑定工作区；`.` 是对话产出区域。保持轻量，只存放文档、图片和小型独立脚本。\n- 对于大项目、代码仓库、多文件应用或需要安装依赖、编译的任务，拒绝在此创建或执行，并明确引导用户创建或选择工作区、将当前聊天绑定到该工作区，再使用或创建非共享工作区，或挂载本地项目文件夹。小型一次性产出可直接完成。\n- 文件工具与终端从 `.` 开始，附件、产出及 Markdown 引用使用相对路径。"
         };
         return match output_path {
             Some(output) => format!("{text}\n\n{}", buildWorkspaceTerminalPathSection(terminal_path_mappings, output, use_english, true)),
@@ -597,12 +563,13 @@ fn getWorkspaceGuidelines(
         .filter(|folder| !folder.trim().is_empty())
         .filter(|folder| seen.insert(folder.to_string()))
         .map(|folder| {
-            let managed = operit_vfs::VfsPath::managedStoragePath(folder).is_some();
-            let label = match (managed, use_english) {
-                (true, true) => "synced storage: documents, images, small scripts only",
-                (true, false) => "同步存储：仅文档、图片、小脚本",
-                (false, true) => "external mount: project files, dependencies and build artifacts; not copied by file sync",
-                (false, false) => "外部挂载：项目、依赖、编译产物；不复制同步",
+            let label = match (operit_vfs::VfsPath::workspaceFolderSharing(folder), use_english) {
+                (Some(true), true) => "shared workspace: documents, images, small scripts only",
+                (Some(true), false) => "共享工作区：仅文档、图片、小脚本",
+                (Some(false), true) => "non-shared workspace: project files, Git, dependencies and build artifacts; not copied by file sync",
+                (Some(false), false) => "非共享工作区：项目、Git、依赖、编译产物；不复制同步",
+                (None, true) => "external mount: project files, dependencies and build artifacts; not copied by file sync",
+                (None, false) => "外部挂载：项目、依赖、编译产物；不复制同步",
             };
             let address = if operit_vfs::VfsPath::splitNodePath(folder).is_some() {
                 folder.to_string()
@@ -615,11 +582,11 @@ fn getWorkspaceGuidelines(
         .join("\n");
     let base_guidelines = if use_english {
         format!(
-            "WORKSPACE:\n- `.` is the primary workspace. Folder paths:\n{mounted_folders}\n- File tools and terminal sessions start from `.`. Use relative paths for attachments, outputs and Markdown links. Use Host-resolved paths for terminal access to other mounts.\n- Use an external mount for repositories, large/multi-file projects, dependencies, bulk data and ALL build artifacts. The synced workspace body is only for documents, images and small standalone scripts. If no external mount is listed, ask the user to mount a local project folder before starting project work. Do not bypass this with temporary folders, symlinks, exclusions or larger sync limits.\n- `nodeName:path` addresses another device. Managed files synchronize eventually after this device opts in; verify arrival before use. External mounts address a specific device; use their exact address. Received file bodies are local and remain usable offline."
+            "WORKSPACE:\n- `.` is the primary workspace. Folder paths:\n{mounted_folders}\n- File tools and terminal sessions start from `.`. Use relative paths for attachments, outputs and Markdown links. Use Host-resolved paths for terminal access to other mounts.\n- Use a non-shared internal folder or an external mount for repositories, large/multi-file projects, dependencies, bulk data and ALL build artifacts. The synced workspace body is only for documents, images and small standalone scripts. If no non-shared workspace or project mount is listed, ask the user to use or create a non-shared workspace, or mount a local project folder before starting project work. Do not bypass this with temporary folders, symlinks, exclusions or larger sync limits.\n- `nodeName:path` addresses another device. Managed files synchronize eventually after this device opts in; verify arrival before use. External mounts address a specific device; use their exact address. Received file bodies are local and remain usable offline."
         )
     } else {
         format!(
-            "工作区：\n- `.` 是主工作区。文件夹路径：\n{mounted_folders}\n- 文件工具与终端从 `.` 开始，附件、产出及 Markdown 引用使用相对路径。终端访问其他挂载时使用 Host 解析的路径。\n- 仓库、大型或多文件项目、依赖、批量数据和所有编译产物必须放在外部挂载目录。同步工作区本体只放文档、图片和小型独立脚本。未列出外部挂载时，先引导用户挂载本地项目文件夹，再开始项目工作；不能用临时目录、软链接、排除规则或调大同步限额绕过。\n- `nodeName:path` 指向其他设备。本机确认后，受管理文件最终一致同步，使用前确认已到达；外部挂载保留在所属设备，使用其准确地址访问。"
+            "工作区：\n- `.` 是主工作区。文件夹路径：\n{mounted_folders}\n- 文件工具与终端从 `.` 开始，附件、产出及 Markdown 引用使用相对路径。终端访问其他挂载时使用 Host 解析的路径。\n- 仓库、大型或多文件项目、依赖、批量数据和所有编译产物必须放在非共享工作区或外部挂载目录。同步工作区本体只放文档、图片和小型独立脚本。未列出非共享工作区或项目挂载时，先引导用户使用或创建非共享工作区，或挂载本地项目文件夹，再开始项目工作；不能用临时目录、软链接、排除规则或调大同步限额绕过。\n- `nodeName:path` 指向其他设备。本机确认后，受管理文件最终一致同步，使用前确认已到达；外部挂载保留在所属设备，使用其准确地址访问。"
         )
     };
     let terminal_section = buildWorkspaceTerminalPathSection(terminal_path_mappings, workspace_path, use_english, false);
@@ -689,6 +656,7 @@ fn collapse_blank_lines(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{PackageInfo, SystemPromptConfig, SystemPromptOptions};
+    use operit_tools::tools::ToolPermissionSystem::AiPermissionMode;
 
     /// Fresh empty registry per call: these tests assert built-in composition, not hook interplay.
     fn empty_registry() -> crate::chat::hooks::PromptHookRegistry::PromptHookRegistry {
@@ -821,7 +789,7 @@ mod tests {
                 if workspace.is_none() {
                     assert!(!prompt.contains(&format!("```json\n{defaults}\n```")));
                     assert!(prompt.contains(if use_english { "decline to create or run it here" } else { "拒绝在此创建或执行" }));
-                    assert!(prompt.contains(if use_english { "Explicitly guide the user to create or select a workspace, bind this chat to it, then mount a local project folder" } else { "明确引导用户创建或选择工作区、将当前聊天绑定到该工作区，再挂载本地项目文件夹" }));
+                    assert!(prompt.contains(if use_english { "Explicitly guide the user to create or select a workspace, bind this chat to it, then use or create a non-shared workspace, or mount a local project folder" } else { "明确引导用户创建或选择工作区、将当前聊天绑定到该工作区，再使用或创建非共享工作区，或挂载本地项目文件夹" }));
                     continue;
                 }
                 assert!(prompt.contains(&format!("```json\n{defaults}\n```")));
@@ -848,6 +816,7 @@ mod tests {
             workspace_folders: vec![
                 "/operitapp/workspaces/test".to_string(),
                 "/virtual/windows/d/Code/stm32".to_string(),
+                "owner://operitapp/data/data/local_workspaces/test".to_string(),
             ],
             ..SystemPromptOptions::default()
         })
@@ -856,8 +825,9 @@ mod tests {
         assert!(prompt.contains("`.` is the primary workspace"));
         assert!(prompt.contains("../../../virtual/windows/d/Code/stm32"));
         assert!(prompt.contains("external mount: project files, dependencies and build artifacts; not copied by file sync"));
-        assert!(prompt.contains("synced storage: documents, images, small scripts only"));
-        assert!(prompt.contains("If no external mount is listed"));
+        assert!(prompt.contains("shared workspace: documents, images, small scripts only"));
+        assert!(prompt.contains("non-shared workspace: project files, Git, dependencies and build artifacts; not copied by file sync"));
+        assert!(prompt.contains("If no non-shared workspace or project mount is listed"));
         assert!(prompt.contains("Use relative paths for attachments, outputs and Markdown"));
         assert!(!prompt.contains("/operitapp/workspaces/test"));
         assert!(!prompt.contains("not in file-tool path parameters"));
@@ -923,11 +893,20 @@ mod tests {
     /// Omits terminal paths when tools are disabled or no workspace is bound.
     #[tokio::test(flavor = "current_thread")]
     async fn workspacePromptOmitsPathsWhenToolsAreDisabledOrWorkspaceIsUnbound() {
-        let mut options = workspacePromptOptions(true);
-        options.enable_tools = false;
-        assert!(!SystemPromptConfig::getSystemPrompt(&empty_registry(), options)
-            .await.expect("Tool-prompt policies must succeed in this test")
-            .contains("/Users/test/My Projects"));
+        for use_english in [false, true] {
+            for use_tool_call_api in [false, true] {
+                let mut options = workspacePromptOptions(use_english);
+                options.use_tool_call_api = use_tool_call_api;
+                options.permission_mode = AiPermissionMode::Disabled;
+                let prompt = SystemPromptConfig::getSystemPrompt(&empty_registry(), options)
+                    .await.expect("Tool-prompt policies must succeed in this test");
+                assert!(!prompt.contains("/Users/test/My Projects"));
+                assert!(!prompt.contains("/operitapp/workspaces/"));
+                assert!(!prompt.contains("<tool name="));
+                assert!(!prompt.contains("use_package"));
+                assert!(!prompt.contains(if use_english { "WORKSPACE:" } else { "工作区：" }));
+            }
+        }
         for path in [None, Some(" ".into())] {
             let mut options = workspacePromptOptions(true);
             options.workspace_path = path;

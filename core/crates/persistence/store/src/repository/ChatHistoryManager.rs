@@ -74,6 +74,20 @@ const RUNTIME_CHAT_MESSAGES_UP_TO_SQL: &str = r#"
             ORDER BY messages.timestamp ASC
             "#;
 
+/// Compares the source revision of a summary while allowing later messages to be appended.
+pub fn summarySnapshotStillCurrent(snapshot: &[ChatMessage], current: &[ChatMessage]) -> bool {
+    snapshot.len() <= current.len()
+        && snapshot.iter().zip(current).all(|(captured, live)| {
+            captured.timestamp == live.timestamp
+                && captured.sender == live.sender
+                && captured.roleName == live.roleName
+                && captured.parts == live.parts
+                && captured.pluginExtensions == live.pluginExtensions
+                && captured.selectedVariantIndex == live.selectedVariantIndex
+                && captured.displayMode == live.displayMode
+        })
+}
+
 /// Builds persistence rows for every part in one message revision.
 fn messagePartEntities(
     chatId: &str,
@@ -81,6 +95,8 @@ fn messagePartEntities(
     variantIndex: i32,
     parts: &[MessagePart],
 ) -> Vec<MessagePartEntity> {
+    let empty = [MessagePart::markdown("part-0".to_string(), 0, String::new())];
+    let parts = if parts.is_empty() { &empty } else { parts };
     parts
         .iter()
         .cloned()
@@ -433,12 +449,7 @@ impl ChatHistoryManager {
             .map(|messageEntity| {
                 let baseParts = partsByRevision
                     .remove(&(messageEntity.timestamp, 0))
-                    .ok_or_else(|| {
-                        ChatHistoryManagerError::IllegalState(format!(
-                            "Missing base parts for message {}",
-                            messageEntity.timestamp
-                        ))
-                    })?;
+                    .unwrap_or_default();
                 let baseMessage = messageEntity.toChatMessage(baseParts);
                 let messageVariants = variantsByTimestamp
                     .remove(&messageEntity.timestamp)
@@ -462,12 +473,7 @@ impl ChatHistoryManager {
                         })?;
                     let selectedParts = partsByRevision
                         .remove(&(messageEntity.timestamp, selectedVariant.variantIndex))
-                        .ok_or_else(|| {
-                            ChatHistoryManagerError::IllegalState(format!(
-                                "Missing parts for message {} variant {}",
-                                messageEntity.timestamp, selectedVariant.variantIndex
-                            ))
-                        })?;
+                        .unwrap_or_default();
                     Ok(selectedVariant.applyTo(baseMessage, selectedParts, variantCount))
                 }
             })
@@ -530,7 +536,7 @@ impl ChatHistoryManager {
                     .expect("every archived message must initialize a variant list");
                 let baseParts = partsByRevision
                     .remove(&(messageEntity.timestamp, 0))
-                    .expect("every archived message must have base parts");
+                    .unwrap_or_default();
                 OperitArchivedMessage {
                     baseMessage: ChatMessage {
                         variantCount: messageVariants.len() as i32 + 1,
@@ -541,7 +547,7 @@ impl ChatHistoryManager {
                         .map(|variant| {
                             let parts = partsByRevision
                                 .remove(&(messageEntity.timestamp, variant.variantIndex))
-                                .expect("every archived variant must have parts");
+                                .unwrap_or_default();
                             OperitArchivedMessageVariant::fromEntity(variant, parts)
                         })
                         .collect(),
@@ -695,14 +701,15 @@ impl ChatHistoryManager {
         Ok(())
     }
 
-    /// Saves chat metadata and records a chat snapshot for sync.
+    /// Draft creation and individual edits already journal their own message bodies.
     pub fn saveChatHistory(&self, history: ChatHistory) -> ChatHistoryManagerResult<()> {
         let chatId = history.id.clone();
         let isNewChat = self.chatDao.getChatById(&chatId)?.is_none();
         self.saveChatHistoryInternal(history)?;
-        self.recordChatSnapshot(&chatId)?;
         if isNewChat {
             self.createBinding(&chatId)?;
+        } else {
+            self.recordChatMetadata(&chatId)?;
         }
         Ok(())
     }
@@ -744,7 +751,7 @@ impl ChatHistoryManager {
     ) -> ChatHistoryManagerResult<ChatImportResult> {
         let archive: OperitChatArchive = serde_json::from_str(&jsonString)
             .map_err(|error| ChatHistoryManagerError::IllegalArgument(error.to_string()))?;
-        self.importChatArchive(archive, |_, _, _| {})
+        self.importChatArchive(archive, |_, _, _| {}, |_, error| Err(error))
     }
 
     /// Imports one validated chat archive and reports each persisted chat.
@@ -756,17 +763,36 @@ impl ChatHistoryManager {
     where
         F: FnMut(usize, usize, usize),
     {
-        self.importChatArchive(archive, onChatPersisted)
+        self.importChatArchive(archive, onChatPersisted, |_, error| Err(error))
     }
 
-    /// Validates and imports a chat archive while invoking its persistence callback.
-    fn importChatArchive<F>(
+    /// Imports independent chats in one pass and reports failed chats without interrupting later records.
+    pub fn importChatArchiveWithSkipped<F, S>(
         &self,
         archive: OperitChatArchive,
-        mut onChatPersisted: F,
+        onChatPersisted: F,
+        mut onChatSkipped: S,
     ) -> ChatHistoryManagerResult<ChatImportResult>
     where
         F: FnMut(usize, usize, usize),
+        S: FnMut(String, String),
+    {
+        self.importChatArchive(archive, onChatPersisted, |id, error| {
+            onChatSkipped(id, error.to_string());
+            Ok(())
+        })
+    }
+
+    /// Validates and imports a chat archive while invoking its persistence callback.
+    fn importChatArchive<F, S>(
+        &self,
+        archive: OperitChatArchive,
+        mut onChatPersisted: F,
+        mut onChatError: S,
+    ) -> ChatHistoryManagerResult<ChatImportResult>
+    where
+        F: FnMut(usize, usize, usize),
+        S: FnMut(String, ChatHistoryManagerError) -> ChatHistoryManagerResult<()>,
     {
         if archive.archiveType != ARCHIVE_TYPE {
             return Err(ChatHistoryManagerError::IllegalArgument(format!(
@@ -799,13 +825,19 @@ impl ChatHistoryManager {
         for archivedChat in archive.chats {
             let messageCount = archivedChat.messages.len();
             processedChatCount += 1;
-            let isNewChat = existingIds.insert(archivedChat.id.clone());
+            let id = archivedChat.id.clone();
+            let isNewChat = !existingIds.contains(&id);
+            if let Err(error) = self.saveArchivedChat(archivedChat, isNewChat) {
+                onChatError(id, error)?;
+                counters.skippedCount += 1;
+                continue;
+            }
+            existingIds.insert(id);
             if !isNewChat {
                 counters.updatedCount += 1;
             } else {
                 counters.newCount += 1;
             }
-            self.saveArchivedChat(archivedChat, isNewChat)?;
             onChatPersisted(processedChatCount, totalChatCount, messageCount);
         }
         Ok(ChatImportResult {
@@ -911,11 +943,18 @@ impl ChatHistoryManager {
     }
 
     /// Persists message metadata, revision parts, chat ordering, and sync state atomically.
-    fn persistMessageLocked(
+    fn persistMessageLocked(&self, chatId: &str, message: ChatMessage) -> ChatHistoryManagerResult<ChatMessage> {
+        self.persistMessageIfHistoryUnchanged(chatId, message, None)?
+            .ok_or_else(|| ChatHistoryManagerError::IllegalState("Unconditional message persistence was skipped".into()))
+    }
+
+    /// Persists message metadata, revision parts, chat ordering, and sync state atomically.
+    fn persistMessageIfHistoryUnchanged(
         &self,
         chatId: &str,
         mut messageToPersist: ChatMessage,
-    ) -> ChatHistoryManagerResult<ChatMessage> {
+        expectedHistory: Option<&[ChatMessage]>,
+    ) -> ChatHistoryManagerResult<Option<ChatMessage>> {
         if messageToPersist.selectedVariantIndex < 0 {
             return Err(ChatHistoryManagerError::IllegalArgument(
                 "Variant index must be nonnegative".to_string(),
@@ -925,11 +964,24 @@ impl ChatHistoryManager {
         let variantIndex = messageToPersist.selectedVariantIndex;
         self.bindMessageFileContext(chatId, &mut messageToPersist)?;
         let updatedAt = currentTimeMillis();
-        self.syncStore.mutateMessage(chatId, timestamp, |transaction| {
+        let persisted = self.syncStore.mutateMessage(chatId, timestamp, |transaction| {
             let existing = transaction.queryOne(
                 "SELECT * FROM messages WHERE chatId = ?1 AND timestamp = ?2",
                 sqliteParams![chatId, timestamp],
             )?.as_ref().map(mapMessageEntity).transpose()?;
+            if let Some(expected) = expectedHistory {
+                let snapshot = MessageDao::getSnapshotInTransaction(
+                    transaction, chatId, RUNTIME_CHAT_MESSAGES_SQL, sqliteParams![chatId],
+                )?;
+                let current = self.hydrateMessages(snapshot.messages, snapshot.variants, snapshot.parts)
+                    .map_err(|error| SqliteStoreError::Message(error.to_string()))?
+                    .into_iter()
+                    .filter(|message| message.displayMode != operit_model::ChatMessageDisplayMode::ChatMessageDisplayMode::HIDDEN_PLACEHOLDER)
+                    .collect::<Vec<_>>();
+                if !summarySnapshotStillCurrent(expected, &current) || existing.is_some() {
+                    return Ok(None);
+                }
+            }
             if variantIndex > 0 {
                 transaction.queryOne(
                     "SELECT variantId FROM message_variants WHERE chatId = ?1 AND messageTimestamp = ?2 AND variantIndex = ?3",
@@ -963,9 +1015,9 @@ impl ChatHistoryManager {
             } else if existing.is_none() || messageToPersist.sender != "ai" || messageToPersist.completedAt > 0 || variantIndex > 0 {
                 transaction.execute("UPDATE chats SET updatedAt = ?2 WHERE id = ?1", sqliteParams![chatId, updatedAt])?;
             }
-            Ok(())
+            Ok(Some(()))
         })?;
-        Ok(messageToPersist)
+        Ok(persisted.map(|()| messageToPersist))
     }
 
     /// Resolves an anchored message timestamp against the current stored neighbors.
@@ -1054,13 +1106,14 @@ impl ChatHistoryManager {
         Ok(Some(message))
     }
 
-    /// Inserts a summary message between two neighboring slice anchors.
+    /// Inserts a summary between slice anchors, validating any source snapshot in the write transaction.
     pub fn addSummaryMessageBetweenSliceNeighbors(
         &self,
         chatId: String,
         message: ChatMessage,
         beforeTimestamp: Option<i64>,
         afterTimestamp: Option<i64>,
+        expectedHistory: Option<&[ChatMessage]>,
     ) -> ChatHistoryManagerResult<Option<ChatMessage>> {
         let beforeMessage = if let Some(beforeTimestamp) = beforeTimestamp {
             self.messageDao
@@ -1101,7 +1154,7 @@ impl ChatHistoryManager {
         let messageToPersist =
             self.resolveAnchoredMessageLocked(&chatId, message, beforeTimestamp, afterTimestamp)?;
         if let Some(messageToPersist) = messageToPersist {
-            Ok(Some(self.persistMessageLocked(&chatId, messageToPersist)?))
+            self.persistMessageIfHistoryUnchanged(&chatId, messageToPersist, expectedHistory)
         } else {
             Ok(None)
         }
@@ -1293,8 +1346,8 @@ impl ChatHistoryManager {
                 sqliteParams![chatId, messageTimestamp, nextVariantIndex],
             )?;
             transaction.execute("UPDATE chats SET updatedAt = ?2 WHERE id = ?1", sqliteParams![chatId, updatedAt])?;
-            Ok(nextVariantIndex)
-        })?)
+            Ok(Some(nextVariantIndex))
+        })?.ok_or_else(|| ChatHistoryManagerError::IllegalState("Variant insertion was skipped".into()))?)
     }
 
     /// Selects the active variant for one message.
@@ -1323,7 +1376,7 @@ impl ChatHistoryManager {
             if changed != 1 {
                 return Err(SqliteStoreError::Message(format!("Message {chatId}:{messageTimestamp} does not exist")));
             }
-            Ok(())
+            Ok(Some(()))
         })?;
         Ok(())
     }
@@ -1435,6 +1488,27 @@ impl ChatHistoryManager {
             self.clearCurrentChatId()?;
         }
         Ok(true)
+    }
+
+    /// Lists disposable message-free drafts in one workspace without changing their identities or order.
+    pub fn emptyChatDraftIds(&self, workspaceId: Option<&str>) -> ChatHistoryManagerResult<Vec<String>> {
+        let messageCounts = self.chatDao.getMessageCountsByChatIdDirectly()?;
+        let chats = self.chatDao.getAllChatsDirectly()?;
+        let parents: HashSet<&str> = chats.iter().filter_map(|chat| chat.parentChatId.as_deref()).collect();
+        Ok(chats.iter()
+            .filter(|chat| matches!(chat.title.trim(), "" | "New Chat")
+                && !messageCounts.contains_key(&chat.id)
+                && chat.workspaceId.as_deref() == workspaceId
+                && !chat.locked && !chat.pinned
+                && !parents.contains(chat.id.as_str()))
+            .map(|chat| chat.id.clone())
+            .collect())
+    }
+
+    /// Publishes a single chat's new activity and sidebar position without rewriting its contents.
+    pub fn moveChatToFront(&self, chatId: &str) -> ChatHistoryManagerResult<()> {
+        self.chatDao.moveChatToFront(chatId, currentTimeMillis())?;
+        self.recordChatMetadata(chatId)
     }
 
     /// Builds an unpersisted chat draft with explicit plugin namespace objects.
@@ -1953,11 +2027,6 @@ impl ChatHistoryManager {
 
     fn recordChatMetadata(&self, chatId: &str) -> ChatHistoryManagerResult<()> {
         self.syncStore.recordChatMetadata(chatId)?;
-        Ok(())
-    }
-
-    fn recordChatSnapshot(&self, chatId: &str) -> ChatHistoryManagerResult<()> {
-        self.syncStore.recordChatSnapshot(chatId)?;
         Ok(())
     }
 

@@ -749,14 +749,14 @@ impl ToolRuntimeSupport for RuntimeToolSupport {
                 .callChatModel(RuntimeChatCallRequest {
                     functionType: FunctionType::CHAT,
                     turns: vec![
-                        PromptTurn {
+                        PromptTurn { parts: Vec::new(),
                             kind: PromptTurnKind::SYSTEM,
                             content: FunctionalPrompts::packageDescriptionSystemPrompt(true)
                                 .to_string(),
                             tool_name: None,
                             metadata: HashMap::new(),
                         },
-                        PromptTurn {
+                        PromptTurn { parts: Vec::new(),
                             kind: PromptTurnKind::USER,
                             content: FunctionalPrompts::packageDescriptionUserPrompt(
                                 pluginName,
@@ -1136,15 +1136,14 @@ impl ToolRuntimeSupport for RuntimeToolSupport {
                         message
                     })?
             };
-            let mut output = String::new();
-            response
-                .collect(&mut |chunk| {
-                    if !chunk.is_empty() && firstOutputAtMs.is_none() {
-                        firstOutputAtMs = Some(operit_host_api::TimeUtils::currentTimeMillis());
-                    }
-                    output.push_str(&chunk);
-                })
-                .await;
+            let mut state = operit_model::AiResponseStream::AiResponseState::default();
+            let mut eventError = None;
+            response.collect(&mut |event| {
+                if event.has_model_output() && firstOutputAtMs.is_none() { firstOutputAtMs = Some(operit_host_api::TimeUtils::currentTimeMillis()); }
+                if eventError.is_none() { eventError = state.apply(&event).err(); }
+            }).await;
+            if let Some(error) = eventError { return Err(error); }
+            let output = operit_model::MessagePartCodec::MessagePartCodec::assistantMarkup(state.parts());
             ensure_response_completed(response.as_ref()).map_err(|error| {
                 let message = error.to_string();
                 modelErrors.set_value(Some(message.clone()));
@@ -1285,7 +1284,7 @@ async fn runAdmittedChatTurn(
     };
     if admitted.cancelled.load(Ordering::Acquire) { return Ok(cancelledBeforeNativeTurn(admitted)); }
     let chatId = &admitted.handle.chatId;
-    let (participantId, message, attachments, replyTimestamp, continuation) = match &admitted.work {
+    let (participantId, message, attachments, replyTimestamp, continuation, hideUserMessage) = match &admitted.work {
         AdmittedChatTurnWork::Submit { input, turn } => {
             let attachments = input.attachments.iter().map(|attachment| operit_model::AttachmentInfo::AttachmentInfo {
                 vfsPath: attachment.vfsPath.as_value().cloned(),
@@ -1335,11 +1334,11 @@ async fn runAdmittedChatTurn(
                     runtime.observeStats();
                     return result;
                 }
-                ChatInitialTurn::Execute { participantId } => (participantId.clone(), text, attachments, input.replyToMessageTimestamp.as_value().copied(), None),
+                ChatInitialTurn::Execute { participantId, hideUserMessage } => (participantId.clone(), text, attachments, input.replyToMessageTimestamp.as_value().copied(), None, *hideUserMessage == Some(true)),
             }
         }
         AdmittedChatTurnWork::Continue { userMessageTimestamp, participantId, .. } =>
-            (Some(participantId.clone()), String::new(), Vec::new(), None, Some(ChatTurnContinuation { userMessageTimestamp: *userMessageTimestamp })),
+            (Some(participantId.clone()), String::new(), Vec::new(), None, Some(ChatTurnContinuation { userMessageTimestamp: *userMessageTimestamp }), false),
     };
     let submission = {
         let mut runtime = holder.lock().await;
@@ -1351,7 +1350,7 @@ async fn runAdmittedChatTurn(
             continuation, nativeExecutionId: Some(admitted.handle.executionId.clone()), outputObserver: admitted.outputObserver.clone(), deferSequenceCompletion: true,
             deferSummary: matches!(admitted.work, AdmittedChatTurnWork::Continue { .. }),
             chatInputSubmitRequestedHandled: true, chatInputSubmittedHandled: true,
-            notifyReply: Some(false), ..ChatTurnOptions::default()
+            notifyReply: Some(false), hideUserMessage, ..ChatTurnOptions::default()
         };
         core.startUserMessage(PromptFunctionType::CHAT, participantId, Some(chatId.clone()),
             message, None, None, None, attachments, reply, options, Some(admitted.lease.clone()))

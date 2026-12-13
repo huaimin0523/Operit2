@@ -51,7 +51,7 @@ Latency measurements and reproduction instructions are in
 - `build_cli_<platform>.py`: CLI builds for Linux, macOS, and Windows.
 - `build_cli_current.py`: CLI build for the current host platform.
 - `build_relay.py`: standalone Windows x86_64 and static musl Linux x86_64 relay archives, using the shared release version. Run on the target host; Linux requires `rustup target add x86_64-unknown-linux-musl`. Deployment scripts, documentation and a build manifest are included; credentials are generated only when deployed.
-- `build_cli_linux_debian12.py`: glibc 2.36-compatible Linux CLI build inside a Debian 12 container (`containers/debian12/`). The image is provisioned through `podman run` + `commit`, avoiding kernel-overlayfs build-context mounts.
+- `build_cli_linux_debian12.py`: glibc 2.36-compatible Linux CLI build inside a Debian 12 container (`containers/debian12/`). The image is provisioned through `podman run` + `commit`, avoiding kernel-overlayfs build-context mounts. The container builds in a workspace mirrored from the tracked files and prepares every ignored path itself, so the result does not depend on host-installed tools or generated state.
 - `build_local.py`: existing current-host App/CLI/ESP32 dispatcher.
 - `build_apple_release.py`: Apple release asset dispatcher.
 - `build_esp32.py`: ESP32 firmware builder.
@@ -196,12 +196,13 @@ private behind the three exported inference C functions. Packaging includes both
 `liboperit_local_llm.so`.
 
 The entry module enables `compressNativeLibs` so the HAP stores shared libraries
-with compression. Before signing, terminal packaging keeps `qemu-harmonix-aarch64`,
-its transitive `DT_NEEDED` libraries and the HNP metadata in both declared packages.
-The dependency check excludes the OS-provided `libc.so` and rejects missing or
-bundled libraries whose ELF architecture differs from the selected target. Full-system emulators, x86 guest programs and libraries
-unreferenced by QEMU-vroot are excluded from the HAP. The offline Alpine tool
-repository remains bundled for terminal, OCR and PDF capabilities.
+with compression. Terminal packaging uses a small Alpine rootfs with Bash,
+Python, Node/npm and apk; ARM64 adds uv/pnpm, Poppler, Tesseract, five pinned
+`tessdata_fast` OCR models and one CJK font. GCC, CMake and other build tools can
+be installed into the guest with apk when needed. The full iOS rootfs profile is
+kept separate. The selected Linux runtime and checksummed rootfs are packaged
+under `resources/rawfile/ohos-linux/`. Native libraries are checked for missing
+dependencies and target ABI mismatches.
 
 Select the build architecture from the repository root:
 
@@ -222,10 +223,6 @@ Before signing, the build checks that all required native libraries are present 
 that every packaged ELF matches the selected ABI. The same selection works with
 `fvm flutter build hap --target-platform ohos-x64` from `apps/flutter/app` after
 staging the required Rust libraries, HARs and terminal packages.
-
-The x86_64 host HNPs still
-run the shared ARM64 Alpine guest through `qemu-harmonix-aarch64`. Supply both
-HNP files under `apps/flutter/app/ohos/entry/hnp/x86_64/` for emulator builds.
 
 ## Apple release helpers
 
@@ -356,7 +353,7 @@ Debug uses a regular executable with dead-code stripping and disables exporting
 all global symbols. Used WebAssembly entry points and Swift-referenced Rust bridge
 entry points remain linked. The iSH runtime also namespaces its
 kernel printf/scanf functions so host V8 calls keep using Darwin libc. See
-`tools/ios-runtime/ish/README.md` for that native regression. Build/cache checks:
+`tools/runtime/ios/ish/README.md` for that native regression. Build/cache checks:
 
 ```bash
 python3 -m unittest discover -s tools/tests -p test_ios_v8_build.py -v
