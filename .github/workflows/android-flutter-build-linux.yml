@@ -207,10 +207,12 @@ jobs:
             echo "sdkmanager not found under $SDK_ROOT/cmdline-tools" >&2
             exit 1
           fi
+          set +o pipefail
           yes | "$SDKMGR" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
           if [ ! -x "$SDK_ROOT/cmake/3.22.1/bin/cmake" ]; then
             yes | "$SDKMGR" --sdk_root="$SDK_ROOT" "cmake;3.22.1"
           fi
+          set -o pipefail
           test -x "$SDK_ROOT/cmake/3.22.1/bin/cmake"
           printf 'sdk.dir=%s\n' "$SDK_ROOT" > apps/flutter/app/android/local.properties
 
