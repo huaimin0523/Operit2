@@ -34,6 +34,7 @@ import 'package:operit2/ui/main/screens/ScreenRouteRegistry.dart';
 import 'package:operit2/ui/theme/OperitTheme.dart';
 import 'package:operit2/ui/window/DesktopWindowChrome.dart';
 import 'package:operit2/ui/main/navigation/ToolPkgCatalogChangeBus.dart';
+import 'package:operit2/data/preferences/AppLanguage.dart';
 
 const _tabPreference = 'chat_sidebar_tab_v1';
 const _preferenceFile = 'user_preferences.preferences.json';
@@ -41,6 +42,8 @@ const _workspaceKey = ValueKey('native-workspace-content');
 
 /// Covers real sidebar registrations, embedded routes, and validated host activation.
 void main() {
+  setUp(() => UserPreferencesManager.appLanguage.value = AppLanguage.chinese);
+  tearDown(() => UserPreferencesManager.appLanguage.value = AppLanguage.system);
   testWidgets(
     'desktop conversation panel animates beside a fixed navigation rail',
     (tester) async {
@@ -1857,7 +1860,7 @@ void main() {
   );
   for (final width in <double>[320, 520]) {
     testWidgets(
-      'workspace preview arrow aligns with the group icon at width $width',
+      'flat workspace preview expands its conversation list at width $width',
       (tester) async {
         await tester.binding.setSurfaceSize(Size(width, 800));
         addTearDown(() => tester.binding.setSurfaceSize(null));
@@ -1880,47 +1883,21 @@ void main() {
         );
         await tester.pumpAndSettle();
         final preview = find.byKey(
-          const ValueKey(
-            'history-limit:workspace:workspace-a::group:legacy-native-folder',
-          ),
+          const ValueKey('history-limit:workspace:workspace-a'),
         );
-        final group = find.byKey(
-          const ValueKey(
-            'workspace-group:workspace:workspace-a::group:legacy-native-folder',
-          ),
-        );
-        final folder = find.descendant(
-          of: group,
-          matching: find.byIcon(Icons.folder_outlined),
-        );
-        expect(tester.getSize(preview).width, tester.getSize(group).width);
-        expect(find.text('展开更多 2'), findsOneWidget);
         expect(
-          tester
-              .getCenter(
-                find.descendant(
-                  of: preview,
-                  matching: find.byIcon(Icons.expand_more),
-                ),
-              )
-              .dx,
-          closeTo(tester.getCenter(folder).dx, 0.01),
+          find.byKey(
+            const ValueKey(
+              'workspace-group:workspace:workspace-a::group:legacy-native-folder',
+            ),
+          ),
+          findsNothing,
         );
+        expect(find.text('展开更多 2'), findsOneWidget);
 
         await tester.tap(find.text('展开更多 2'));
         await tester.pumpAndSettle();
         expect(find.text('Title preview-5'), findsOneWidget);
-        expect(
-          tester
-              .getCenter(
-                find.descendant(
-                  of: preview,
-                  matching: find.byIcon(Icons.expand_less),
-                ),
-              )
-              .dx,
-          closeTo(tester.getCenter(folder).dx, 0.01),
-        );
         await tester.tap(
           find.descendant(
             of: preview,
@@ -1935,6 +1912,60 @@ void main() {
     );
   }
 
+  testWidgets(
+    'bound workspace chats are flat while unbound chats retain groups',
+    (tester) async {
+      final histories = <core.ChatHistoryListItem>[
+        _chat('bound-grouped', group: 'Project Folder'),
+        _chat('bound-ungrouped', group: null),
+        _chat('unbound-grouped', workspaceId: null, group: 'Personal Folder'),
+        _chat('unbound-ungrouped', workspaceId: null, group: null),
+      ];
+      final bridge = _registry(chats: histories);
+      await tester.pumpWidget(
+        _nativeDrawer(
+          bridge,
+          expanded: true,
+          currentChatId: null,
+          histories: histories,
+          onActivated: () {},
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(
+        find.byKey(
+          const ValueKey(
+            'workspace-group:workspace:workspace-a::group:Project Folder',
+          ),
+        ),
+        findsNothing,
+      );
+      expect(
+        find.byKey(
+          const ValueKey(
+            'workspace-group:workspace:unbound::group:Personal Folder',
+          ),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('workspace-group:workspace:unbound')),
+        findsOneWidget,
+      );
+      for (final title in <String>[
+        'Title bound-grouped',
+        'Title bound-ungrouped',
+        'Title unbound-grouped',
+        'Title unbound-ungrouped',
+      ]) {
+        expect(find.text(title), findsOneWidget);
+      }
+      expect(find.text('未分组'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
   for (final expanded in <bool>[true, false]) {
     for (final source in <String?>[
       'chat-a',
@@ -1946,7 +1977,7 @@ void main() {
       null,
     ]) {
       testWidgets(
-        '${expanded ? 'expanded' : 'collapsed'} native create inherits the selected workspace and visible group for $source',
+        '${expanded ? 'expanded' : 'collapsed'} native create inherits only an unbound visible group for $source',
         (tester) async {
           final bridge = _registry();
           var activations = 0;
@@ -1984,12 +2015,7 @@ void main() {
           final request = bridge.calls.singleWhere(
             (call) => call.methodName == 'createNewChat',
           );
-          final grouped = <String>{
-            'chat-a',
-            'chat-b',
-            'child',
-            'cross-workspace-child',
-          }.contains(source);
+          final grouped = <String>{'chat-b'}.contains(source);
           expect(request.args, {
             'setAsCurrentChat': !grouped,
             'sourceChatId': null,
@@ -2135,15 +2161,10 @@ void main() {
       expect((requests[0].args as Map)['workspaceId'], isNull);
       expect((requests[1].args as Map)['workspaceId'], 'workspace-a');
       expect((requests[0].args as Map)['setAsCurrentChat'], isTrue);
-      expect((requests[1].args as Map)['setAsCurrentChat'], isFalse);
+      expect((requests[1].args as Map)['setAsCurrentChat'], isTrue);
       expect(
-        bridge.calls
-            .singleWhere((call) => call.methodName == 'updateChatGroups')
-            .args,
-        {
-          'chatIds': ['new-chat-id'],
-          'groupName': 'legacy-native-folder',
-        },
+        bridge.calls.where((call) => call.methodName == 'updateChatGroups'),
+        isEmpty,
       );
     },
   );
@@ -2291,6 +2312,7 @@ Widget _host(
   unconfiguredChildEnabled: true,
   hostInteractionHostsEnabled: false,
   child: MaterialApp(
+    locale: const Locale('zh'),
     localizationsDelegates: AppLocalizations.localizationsDelegates,
     supportedLocales: AppLocalizations.supportedLocales,
     home: Scaffold(
@@ -2854,6 +2876,7 @@ Widget _tabletSidebar(
   unconfiguredChildEnabled: true,
   hostInteractionHostsEnabled: false,
   child: MaterialApp(
+    locale: const Locale('zh'),
     localizationsDelegates: AppLocalizations.localizationsDelegates,
     supportedLocales: AppLocalizations.supportedLocales,
     home: Scaffold(

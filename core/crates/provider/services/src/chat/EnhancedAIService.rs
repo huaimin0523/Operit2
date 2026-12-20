@@ -91,8 +91,7 @@ pub struct EnhancedAIService {
     pub conversation_service: ConversationService,
     pub tool_handler: AIToolHandler,
     pub input_processing_state: MutableStateFlow<InputProcessingState>,
-    pub request_window_estimate_flow: MutableStateFlow<Option<i64>>,
-    pub request_window_breakdown_flow: MutableStateFlow<Option<ContextWindowBreakdown>>,
+    pub request_window_estimate_flow: MutableStateFlow<Option<(i64, Option<ContextWindowBreakdown>)>>,
     pub api_preferences: ApiPreferencesMirror,
     pub tool_processing_scope: ToolProcessingScopeMirror,
     pub package_manager: PackageManagerMirror,
@@ -202,6 +201,11 @@ impl EnhancedAISharedState {
 }
 
 pub trait SendMessageCallbacks: Send + Sync {
+    /// Commits a device transition against the finalized prompt before the new input is appended.
+    fn onSystemPrompt(&self, _system: &mut String) -> Result<Option<PromptTurn>, String> {
+        Ok(None)
+    }
+
     /// Reports a provider error while its request is being retried.
     fn onNonFatalError(&self, error: String);
 
@@ -792,9 +796,14 @@ impl SystemPromptComposer for RuntimeSystemPromptComposer {
             let workspace_path_mappings = filesystem.as_ref().map(|filesystem| {
                 resolve_workspace_path_mappings(filesystem, primary_directory, &workspace_folders)
             }).unwrap_or_default();
-            let terminal_path_mappings = resolve_terminal_path_mappings(
-                context.terminalHost.as_deref(), filesystem.as_ref(), primary_directory, &workspace_folders,
-            )?;
+            let mut mount_names = HashMap::new();
+            if let Some(storage) = &context.runtimeStorageHost {
+                if workspace_folders.iter().any(|path| operit_vfs::VfsPath::workspaceFolderSharing(path).is_none()) {
+                    for mount in operit_vfs::MountRegistry::MountRegistry::withStorage(storage.clone()).list()? {
+                        mount_names.insert(mount.vfsPath(), mount.name);
+                    }
+                }
+            }
             let package_manager = self.tool_handler.getOrCreatePackageManager();
             let (enabled_packages, mcp_servers) = {
                 let package_manager_guard = package_manager
@@ -848,7 +857,7 @@ impl SystemPromptComposer for RuntimeSystemPromptComposer {
                     output_path,
                     workspace_folders,
                     workspace_path_mappings,
-                    terminal_path_mappings,
+                    mount_names,
                     use_english,
                     permission_mode: self.permissionMode.clone(),
                     has_image_recognition: request.has_image_recognition,
@@ -890,7 +899,6 @@ impl EnhancedAIService {
             tool_handler,
             input_processing_state: mutableStateFlow(InputProcessingState::Idle),
             request_window_estimate_flow: mutableStateFlow(None),
-            request_window_breakdown_flow: mutableStateFlow(None),
             api_preferences: ApiPreferencesMirror,
             tool_processing_scope: ToolProcessingScopeMirror,
             package_manager: PackageManagerMirror,
@@ -974,9 +982,7 @@ impl EnhancedAIService {
             shared.request_window_estimate = Some(windowSize);
             shared.request_window_breakdown = breakdown;
         }
-        self.request_window_breakdown_flow.set_value(breakdown);
-        self.request_window_estimate_flow
-            .set_value(Some(windowSize));
+        self.request_window_estimate_flow.set_value(Some((windowSize, breakdown)));
     }
 
     fn scale_context_breakdown(
@@ -1109,24 +1115,44 @@ impl EnhancedAIService {
         Ok(metadata)
     }
 
-    /// Reconciles finalized input with the current user turn before counting or sending.
-    pub fn applyFinalizedCurrentUserTurn(
-        &self,
-        preparedHistory: Vec<PromptTurn>,
+    /// Applies the committed prefix after hooks, then places a new switch before the current input.
+    fn finalizeHistory(
+        mut preparedHistory: Vec<PromptTurn>,
+        pinnedSystem: Option<String>,
+        callbacks: Option<&(dyn SendMessageCallbacks + Send + Sync)>,
         originalCurrentMessage: &str,
         finalizedCurrentMessage: &str,
-    ) -> Vec<PromptTurn> {
-        apply_finalized_current_user_turn(
+    ) -> Result<Vec<PromptTurn>, AiServiceError> {
+        let mut switch = None;
+        if pinnedSystem.is_some() || callbacks.is_some() {
+            let system = preparedHistory.iter_mut().find(|turn| turn.kind == PromptTurnKind::SYSTEM)
+                .ok_or_else(|| AiServiceError::RequestFailed("Finalized chat has no system prompt".into()))?;
+            switch = match callbacks {
+                Some(callbacks) => callbacks.onSystemPrompt(&mut system.content).map_err(AiServiceError::RequestFailed)?,
+                None => None,
+            };
+            if let Some(prefix) = pinnedSystem { system.content = prefix; }
+        }
+        let mut history = apply_finalized_current_user_turn(
             preparedHistory,
             originalCurrentMessage,
             finalizedCurrentMessage,
-        )
+        );
+        if let Some(switch) = switch {
+            let position = if !finalizedCurrentMessage.is_empty() {
+                history.len() - 1
+            } else {
+                history.len()
+            };
+            history.insert(position, switch);
+        }
+        Ok(history)
     }
 
     /// Prepares provider-facing history with the complete workspace folder set.
     pub async fn prepareConversationHistory(
         &mut self,
-        chatHistory: Vec<PromptTurn>,
+        mut chatHistory: Vec<PromptTurn>,
         processedInput: String,
         chatId: Option<String>,
         workspacePath: Option<String>,
@@ -1140,7 +1166,10 @@ impl EnhancedAIService {
         chatModelIdOverride: Option<String>,
         purpose: PromptPreparationPurpose,
         runtime: &SendMessageRuntime,
-    ) -> Result<Vec<PromptTurn>, AiServiceError> {
+    ) -> Result<(Vec<PromptTurn>, Option<String>), AiServiceError> {
+        let pinnedSystem = chatHistory.first().is_some_and(|turn| {
+            turn.kind == PromptTurnKind::SYSTEM && turn.metadata.contains_key("host.chat.switch")
+        }).then(|| chatHistory.remove(0).content);
         let config = self.getModelConfigForFunction(
             functionType,
             chatProviderIdOverride,
@@ -1211,7 +1240,7 @@ impl EnhancedAIService {
         if let Some(base) = fileDirectory {
             ConversationService::use_relative_attachment_paths(&mut history, &base);
         }
-        Ok(history)
+        Ok((history, pinnedSystem))
     }
 
     /// Prepares a text-only assistant reply through the real conversation prompt and accounting pipeline.
@@ -1320,7 +1349,7 @@ impl EnhancedAIService {
         };
         let mut runtime = self.createSendMessageRuntime(&sendOptions, configuration.clone())?;
         runtime.promptMetadata.insert("promptPreparationId".into(), uuid::Uuid::new_v4().to_string());
-        let history = self.prepareConversationHistory(
+        let (history, pinnedSystem) = self.prepareConversationHistory(
             messages, String::new(), sendOptions.chatId.clone(), options.workspacePath.clone(),
             options.workspaceFolders.clone(), options.promptFunctionType.clone(),
             sendOptions.executionParticipantId.clone(), None, false, FunctionType::CHAT,
@@ -1353,7 +1382,7 @@ impl EnhancedAIService {
         let processed = finalized.processed_input.ok_or_else(||
             AiServiceError::RequestFailed("Summary preparation removed processed input".into()))?;
         Ok(Self::conversationContext(
-            &runtime, self.applyFinalizedCurrentUserTurn(finalized.prepared_history, "", &processed),
+            &runtime, Self::finalizeHistory(finalized.prepared_history, pinnedSystem, None, "", &processed)?,
             tools, true,
         ))
     }
@@ -1538,7 +1567,7 @@ impl EnhancedAIService {
         publishEstimate: bool,
         mut runtime: SendMessageRuntime,
     ) -> Result<(i64, Option<ContextWindowBreakdown>), AiServiceError> {
-        let preparedHistory = self
+        let (preparedHistory, pinnedSystem) = self
             .prepareConversationHistory(
                 chatHistory,
                 message.clone(),
@@ -1602,9 +1631,9 @@ impl EnhancedAIService {
         };
         let processedInput = finalized.processed_input
             .ok_or_else(|| AiServiceError::RequestFailed("Estimate hooks removed processed input".into()))?;
-        let preparedHistory = self.applyFinalizedCurrentUserTurn(
-            finalized.prepared_history, &message, &processedInput,
-        );
+        let preparedHistory = Self::finalizeHistory(
+            finalized.prepared_history, pinnedSystem, None, &message, &processedInput,
+        )?;
         self.estimatePreparedRequestWindowWithBreakdown(
             serviceForFunction,
             &preparedHistory,
@@ -1690,13 +1719,9 @@ impl EnhancedAIService {
     }
 
     #[allow(non_snake_case)]
-    pub fn requestWindowEstimateFlow(&self) -> MutableStateFlow<Option<i64>> {
+    /// Publishes the size and its breakdown as one request snapshot.
+    pub fn requestWindowEstimateFlow(&self) -> MutableStateFlow<Option<(i64, Option<ContextWindowBreakdown>)>> {
         self.request_window_estimate_flow.clone()
-    }
-
-    #[allow(non_snake_case)]
-    pub fn requestWindowBreakdownFlow(&self) -> MutableStateFlow<Option<ContextWindowBreakdown>> {
-        self.request_window_breakdown_flow.clone()
     }
 
     /// Sends a user message through the prompt, provider, and tool loop.
@@ -2049,7 +2074,7 @@ impl EnhancedAIService {
         let runtimeSupport = self.provider_runtime_context.shared_support();
         let startTime = runtimeSupport.messageTimingNow();
         lifecycle.push(SendMessageLifecycleStage::PrepareConversationHistory);
-        let preparedHistory = self
+        let (preparedHistory, pinnedSystem) = self
             .prepareConversationHistory(
                 execContext.conversationHistory.clone(),
                 message.clone(),
@@ -2219,11 +2244,14 @@ impl EnhancedAIService {
         lifecycle.push(SendMessageLifecycleStage::StripGeminiThoughtSignatureMeta);
 
         lifecycle.push(SendMessageLifecycleStage::ApplyFinalizedCurrentUserTurn);
-        let requestHistory = self.applyFinalizedCurrentUserTurn(
+        if !self.isExecutionContextActive(&execContext) { return Ok(()); }
+        let requestHistory = Self::finalizeHistory(
             finalPreparedHistory,
+            pinnedSystem,
+            callbacks.as_deref(),
             &message,
             &finalProcessedInput,
-        );
+        )?;
         lifecycle.push(SendMessageLifecycleStage::SyncRequestHistoryToExecutionContext);
         execContext.conversationHistory.clear();
         execContext
@@ -3328,7 +3356,6 @@ impl Clone for EnhancedAIService {
             tool_handler: self.tool_handler.clone(),
             input_processing_state: self.input_processing_state.clone(),
             request_window_estimate_flow: self.request_window_estimate_flow.clone(),
-            request_window_breakdown_flow: self.request_window_breakdown_flow.clone(),
             api_preferences: self.api_preferences.clone(),
             tool_processing_scope: self.tool_processing_scope.clone(),
             package_manager: self.package_manager.clone(),
@@ -3926,51 +3953,7 @@ fn workspace_prompt_directories<'a>(primary: Option<&'a str>, folders: &'a [Stri
     directories
 }
 
-/// Resolves the primary root and every mounted folder without searching for directories.
-/// Uses the exact same Host resolver as terminal execution. Prompt composition
-/// has no platform policy and never turns a physical root into a guest path.
-fn resolve_terminal_path_mappings(
-    host: Option<&dyn operit_host_api::TerminalHost>,
-    filesystem: Option<&VisualFileSystem>,
-    primary: Option<&str>,
-    folders: &[String],
-) -> Result<Vec<crate::chat::config::SystemPromptConfig::TerminalPathMapping>, String> {
-    use crate::chat::config::SystemPromptConfig::{TerminalPathMapping, TerminalPathResolution};
-    let Some(host) = host else { return Ok(Vec::new()); };
-    let settings = host.terminalProfileSettings().map_err(|error| error.message)?;
-    let directories = workspace_prompt_directories(primary, folders);
-    let resolve_host = |path: &str| {
-        filesystem.ok_or_else(|| operit_host_api::HostError::new("File path mapping is unavailable"))?
-            .terminalDirectory(host, path)
-            .map_err(operit_host_api::HostError::new)
-    };
-    let mut mappings = Vec::new();
-    for profile in settings.profiles {
-        for path in &directories {
-            let file_path = match (operit_vfs::VfsPath::splitNodePath(path), primary) {
-                (Some(_), _) | (None, None) => (*path).to_string(),
-                (None, Some(base)) => operit_vfs::VfsPath::relativeFileToolPath(base, path)?,
-            };
-            let resolution = match operit_vfs::VfsPath::splitNodePath(path) {
-                Some((owner, _)) => TerminalPathResolution::RemoteNode(owner.to_string()),
-                None => match host.resolveWorkingDirectory(&format!("profile:{}", profile.id), &profile.terminalType, path, &resolve_host) {
-                    Ok(path) => TerminalPathResolution::Resolved(path),
-                    Err(error) => TerminalPathResolution::Unavailable(error.to_string()),
-                },
-            };
-            mappings.push(TerminalPathMapping {
-                profile_id: profile.id.clone(),
-                profile_name: profile.name.clone(),
-                terminal_type: profile.terminalType.clone(),
-                vfs_path: (*path).into(),
-                file_path,
-                resolution,
-            });
-        }
-    }
-    Ok(mappings)
-}
-
+/// Exposes portable workspace roots to prompt hooks.
 fn resolve_workspace_path_mappings(
     filesystem: &VisualFileSystem,
     workspace_path: Option<&str>,
@@ -3991,6 +3974,57 @@ mod provider_error_callback_tests {
     struct CallbackEvents {
         errors: Mutex<Vec<String>>,
         tokenLimitExceeded: AtomicBool,
+    }
+
+    struct SwitchCallback;
+
+    impl SendMessageCallbacks for SwitchCallback {
+        /// Observes the fully composed target before restoring the previous device prompt.
+        fn onSystemPrompt(&self, system: &mut String) -> Result<Option<PromptTurn>, String> {
+            assert_eq!(system, "target after hooks");
+            *system = "previous device".into();
+            Ok(Some(PromptTurn::new(PromptTurnKind::SWITCH, "device delta")))
+        }
+
+        /// Rejects unrelated error delivery in this prompt-only fixture.
+        fn onNonFatalError(&self, _: String) { panic!("unexpected provider error"); }
+
+        /// Rejects unrelated compaction in this prompt-only fixture.
+        fn onTokenLimitExceeded(&self) { panic!("unexpected compaction"); }
+    }
+
+    /// Places a switch before the current input once, including when hooks already appended that input.
+    #[test]
+    fn environment_switch_finalizes_prefix_and_current_input_once() {
+        for hasCurrentInput in [false, true] {
+            let mut prepared = vec![
+                PromptTurn::new(PromptTurnKind::SYSTEM, "target after hooks"),
+                PromptTurn::new(PromptTurnKind::ASSISTANT, "progress so far"),
+            ];
+            if hasCurrentInput { prepared.push(PromptTurn::new(PromptTurnKind::USER, "question")); }
+            let finalized = EnhancedAIService::finalizeHistory(
+                prepared, Some("first device".into()), Some(&SwitchCallback), "question", "processed question",
+            ).unwrap();
+            assert_eq!(finalized, [
+                PromptTurn::new(PromptTurnKind::SYSTEM, "first device"),
+                PromptTurn::new(PromptTurnKind::ASSISTANT, "progress so far"),
+                PromptTurn::new(PromptTurnKind::SWITCH, "device delta"),
+                PromptTurn::new(PromptTurnKind::USER, "processed question"),
+            ]);
+        }
+        let resumed = EnhancedAIService::finalizeHistory(
+            vec![
+                PromptTurn::new(PromptTurnKind::SYSTEM, "target after hooks"),
+                PromptTurn::new(PromptTurnKind::USER, "already submitted"),
+            ], None, Some(&SwitchCallback), "", "",
+        ).unwrap();
+        assert_eq!(resumed[0].content, "previous device");
+        assert_eq!(resumed[1].content, "already submitted");
+        assert_eq!(resumed.last().unwrap().kind, PromptTurnKind::SWITCH);
+        let estimate = EnhancedAIService::finalizeHistory(
+            vec![PromptTurn::new(PromptTurnKind::SYSTEM, "fresh estimate")], Some("first device".into()), None, "", "",
+        ).unwrap();
+        assert_eq!(estimate, [PromptTurn::new(PromptTurnKind::SYSTEM, "first device")]);
     }
 
     impl SendMessageCallbacks for CallbackEvents {
@@ -4213,7 +4247,7 @@ mod workspace_path_tests {
     /// Keeps the file-tool folder contract in the Rust prompt and leaves terminal mappings to its plugin.
     #[tokio::test(flavor = "current_thread")]
     async fn qualified_local_folders_share_the_primary_prompt_namespace() {
-        use crate::chat::config::SystemPromptConfig::{SystemPromptConfig, SystemPromptOptions, TerminalPathMapping, TerminalPathResolution};
+        use crate::chat::config::SystemPromptConfig::{SystemPromptConfig, SystemPromptOptions};
         use operit_host_api::FileSource;
         let root = std::env::temp_dir().join("Operit qualified workspace paths");
         let files = VisualFileSystem::builtinOnly(
@@ -4315,6 +4349,9 @@ mod model_identity_tests {
             thinkingLevel: None,
             summary: Default::default(),
             localRuntime: Default::default(),
+            priceRate: None,
+            rateWindows: Vec::new(),
+            pricingFromOverride: false,
         }
     }
 
@@ -4721,7 +4758,7 @@ fn count_history(counts: &mut ContextWindowBreakdown, prepared_history: &[Prompt
             PromptTurnKind::TOOL_RESULT => {
                 counts.toolResultTokens += ChatUtils::estimate_token_count(&text);
             }
-            PromptTurnKind::ASSISTANT | PromptTurnKind::SUMMARY => {
+            PromptTurnKind::ASSISTANT | PromptTurnKind::SUMMARY | PromptTurnKind::SWITCH => {
                 counts.conversationTokens += ChatUtils::estimate_token_count(&text);
             }
             PromptTurnKind::USER => {

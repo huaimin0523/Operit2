@@ -356,6 +356,20 @@ impl NativeArchiveStagingHost {
         Ok(())
     }
 
+    /// Removes the empty placeholder while retaining its lease for a single picker rename.
+    pub fn claimImportPath(&self, archiveId: &str) -> HostResult<PathBuf> {
+        let path = self.uploadingArchivePath(archiveId)?;
+        let uploads = self.uploads.lock()
+            .map_err(|_| HostError::new("Archive staging upload state is poisoned"))?;
+        let upload = uploads.get(archiveId)
+            .ok_or_else(|| HostError::new("Unknown archive upload"))?;
+        if upload.sealed || upload.expectedByteLength.is_none() || fs::metadata(&path)?.len() != 0 {
+            return Err(HostError::new("Archive is not an empty pending import"));
+        }
+        fs::remove_file(&path)?;
+        Ok(path)
+    }
+
     /// Resolves one upload-in-progress path from a validated opaque archive ID.
     fn uploadingArchivePath(&self, archiveId: &str) -> HostResult<PathBuf> {
         self.validateArchiveId(archiveId)?;
@@ -554,7 +568,8 @@ impl NativeRuntimeStorageHost {
         if normalized == "workspaces" || normalized.starts_with("workspaces/") {
             return Ok(Some(self.workspaceRoot.as_path()));
         }
-        if ["runtime/data/chat_outputs", "runtime/data/chat_attachments", "runtime/data/attachment_sources"].iter().any(|root|
+        if ["runtime/data/chat_outputs", "runtime/data/chat_attachments", "runtime/data/attachment_sources",
+            operit_host_contract::RuntimeStorageLayout::RUNTIME_CLEAN_ON_EXIT_DIR_PATH].iter().any(|root|
             normalized == *root || normalized.starts_with(&format!("{root}/")) || root.starts_with(&format!("{normalized}/"))) {
             return Ok(Some(self.runtimeRoot.as_path()));
         }
@@ -813,7 +828,7 @@ impl RuntimeStorageHost for NativeRuntimeStorageHost {
             let Some(metadata) = operit_host_contract::FileScan::readPath(&prefixedPath(&storagePrefix, Path::new(&name)),
                 entry.metadata().map_err(|error| storageIoError("Inspect storage entry", &entry.path(), error)))? else { continue; };
             // Do not copy link targets or try reading sockets, devices and FIFOs as files.
-            if managedWorkspace && (isStorageLink(&metadata) || (!metadata.is_dir() && !metadata.is_file())) {
+            if isStorageLink(&metadata) || (managedWorkspace && !metadata.is_dir() && !metadata.is_file()) {
                 continue;
             }
             entries.push(RuntimeStorageEntry {

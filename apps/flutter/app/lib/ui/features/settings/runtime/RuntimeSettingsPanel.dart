@@ -27,6 +27,7 @@ import 'NetworkControlPanel.dart';
 import 'SpaceIdentityLabels.dart';
 
 String _deviceInfoName(generated.LinkDeviceInfo info) {
+  if (info.customName != null) return info.customName!;
   final parts = [
     info.platform.trim(),
     info.model.trim(),
@@ -434,6 +435,7 @@ class _RuntimeSettingsPanelState extends State<RuntimeSettingsPanel>
     );
     final path = _relayPathText(l10n, names, projected);
     return _DeviceSpaceRow(
+      deviceId: deviceId,
       leading: incompatible
           ? Icon(
               Icons.link_off_outlined,
@@ -568,6 +570,7 @@ class _RuntimeSettingsPanelState extends State<RuntimeSettingsPanel>
     );
     final path = _relayPathText(l10n, names, device);
     return _DeviceSpaceRow(
+      deviceId: device.deviceId,
       leading: Icon(
         icon,
         color: incompatible
@@ -1065,6 +1068,7 @@ class _RuntimeSettingsPanelState extends State<RuntimeSettingsPanel>
 
   /// Rebuilds synchronization history from this device's current content.
   Future<void> _resetTransactions() async {
+    if (_busy) return;
     setState(() => _busy = true);
     try {
       await _clients.application.syncResetTransactions();
@@ -1078,25 +1082,58 @@ class _RuntimeSettingsPanelState extends State<RuntimeSettingsPanel>
     }
   }
 
-  /// Prompts for and persists a new name for the current device space.
-  Future<void> _renameCurrentDeviceSpace() async {
-    final currentDeviceSpace = _currentDeviceSpace;
-    if (currentDeviceSpace == null) {
-      return;
-    }
-    final spaceName = await _RenameCurrentDeviceSpaceDialog.show(
-      context,
-      initialName: currentDeviceSpace.spaceName,
+  /// Stages a fresh node identity and restarts through the platform lifecycle owner.
+  Future<void> _replaceNodeIdentity() async {
+    if (_busy) return;
+    final l10n = context.l10n;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: Text(l10n.settingsRuntimeReplaceNodeIdentity),
+        content: Text(l10n.settingsRuntimeReplaceNodeIdentityDescription),
+        actions: <Widget>[
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: Text(l10n.cancel),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: Text(l10n.settingsRuntimeReplaceNodeIdentityConfirm),
+          ),
+        ],
+      ),
     );
-    if (spaceName == null) {
-      return;
-    }
+    if (confirmed != true || !mounted || _busy) return;
     setState(() => _busy = true);
     try {
-      final renamed = await _clients.server.runtimeRemoteLinkService
-          .renameDeviceSpace(spaceName: spaceName);
-      if (mounted) {
-        setState(() => _currentDeviceSpace = renamed);
+      await _clients.application.prepareNodeIdentityReplacement();
+      await platformCoreProxy.restartApplication();
+    } catch (error) {
+      if (mounted) _showDeviceFeedback(error);
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  /// Edits the local device label or the shared Space name independently.
+  Future<void> _rename({required bool device}) async {
+    final space = _currentDeviceSpace;
+    final local = _projectedDevice(_topology?.currentDeviceId ?? '');
+    if (space == null || (device && local == null)) return;
+    final name = await _RenameDialog.show(
+      context,
+      initialName: device ? local!.deviceName : space.spaceName,
+      deviceId: device ? local!.deviceId : null,
+    );
+    if (name == null || !mounted) return;
+    setState(() => _busy = true);
+    try {
+      final service = _clients.server.runtimeRemoteLinkService;
+      if (device) {
+        await service.renameCurrentDevice(name: name);
+      } else {
+        final renamed = await service.renameDeviceSpace(spaceName: name);
+        if (mounted) setState(() => _currentDeviceSpace = renamed);
       }
       await _refreshTopology();
     } catch (error) {
@@ -1322,9 +1359,11 @@ class _RuntimeSettingsPanelState extends State<RuntimeSettingsPanel>
         deviceSpace: _currentDeviceSpace,
         topology: _topology,
         busy: _busy,
-        onRename: _renameCurrentDeviceSpace,
+        onRename: () => _rename(device: false),
+        onRenameDevice: () => _rename(device: true),
         onLeave: _leaveCurrentDeviceSpace,
         onResetTransactions: _resetTransactions,
+        onReplaceNodeIdentity: _replaceNodeIdentity,
         onOpenProfile: widget.onOpenProfile,
         onDisconnectDevice: _disconnectDeviceSpaceConnection,
         connectionMessage: _connectionMessage == null
@@ -1497,8 +1536,10 @@ class _DeviceSpaceOverviewCard extends StatelessWidget {
     required this.topology,
     required this.busy,
     required this.onRename,
+    required this.onRenameDevice,
     required this.onLeave,
     required this.onResetTransactions,
+    required this.onReplaceNodeIdentity,
     required this.onOpenProfile,
     required this.onDisconnectDevice,
     required this.connectionMessage,
@@ -1509,8 +1550,10 @@ class _DeviceSpaceOverviewCard extends StatelessWidget {
   final generated.RuntimeDeviceSpaceTopology? topology;
   final bool busy;
   final VoidCallback onRename;
+  final VoidCallback onRenameDevice;
   final VoidCallback onLeave;
   final VoidCallback onResetTransactions;
+  final VoidCallback onReplaceNodeIdentity;
   final VoidCallback onOpenProfile;
   final Future<generated.RuntimeDeviceSpaceTopology> Function(String deviceId)
   onDisconnectDevice;
@@ -1537,10 +1580,24 @@ class _DeviceSpaceOverviewCard extends StatelessWidget {
             ),
           Align(
             alignment: AlignmentDirectional.centerEnd,
-            child: TextButton.icon(
-              onPressed: busy ? null : onLeave,
-              icon: const Icon(Icons.logout_outlined),
-              label: Text(l10n.settingsRuntimeLeaveSpace),
+            child: Wrap(
+              children: <Widget>[
+                TextButton.icon(
+                  onPressed: busy ? null : onResetTransactions,
+                  icon: const Icon(Icons.restart_alt_rounded),
+                  label: Text(l10n.settingsRuntimeResetTransactions),
+                ),
+                TextButton.icon(
+                  onPressed: busy ? null : onReplaceNodeIdentity,
+                  icon: const Icon(Icons.fingerprint_rounded),
+                  label: Text(l10n.settingsRuntimeReplaceNodeIdentity),
+                ),
+                TextButton.icon(
+                  onPressed: busy ? null : onLeave,
+                  icon: const Icon(Icons.logout_outlined),
+                  label: Text(l10n.settingsRuntimeLeaveSpace),
+                ),
+              ],
             ),
           ),
         ],
@@ -1576,16 +1633,29 @@ class _DeviceSpaceOverviewCard extends StatelessWidget {
                         tooltip: context.l10n.uiRuntimeSettingsPanelTooltip,
                         onSelected: (action) {
                           switch (action) {
+                            case _DeviceSpaceMenuAction.renameDevice:
+                              onRenameDevice();
                             case _DeviceSpaceMenuAction.rename:
                               onRename();
                             case _DeviceSpaceMenuAction.resetTransactions:
                               onResetTransactions();
+                            case _DeviceSpaceMenuAction.replaceNodeIdentity:
+                              onReplaceNodeIdentity();
                             case _DeviceSpaceMenuAction.leave:
                               onLeave();
                           }
                         },
                         itemBuilder: (context) =>
                             <PopupMenuEntry<_DeviceSpaceMenuAction>>[
+                              PopupMenuItem<_DeviceSpaceMenuAction>(
+                                value: _DeviceSpaceMenuAction.renameDevice,
+                                enabled: !busy,
+                                child: ListTile(
+                                  contentPadding: EdgeInsets.zero,
+                                  leading: const Icon(Icons.devices_outlined),
+                                  title: Text(l10n.settingsRuntimeRenameDevice),
+                                ),
+                              ),
                               PopupMenuItem<_DeviceSpaceMenuAction>(
                                 value: _DeviceSpaceMenuAction.rename,
                                 enabled: !busy,
@@ -1605,6 +1675,20 @@ class _DeviceSpaceOverviewCard extends StatelessWidget {
                                   ),
                                   title: Text(
                                     l10n.settingsRuntimeResetTransactions,
+                                  ),
+                                ),
+                              ),
+                              PopupMenuItem<_DeviceSpaceMenuAction>(
+                                value:
+                                    _DeviceSpaceMenuAction.replaceNodeIdentity,
+                                enabled: !busy,
+                                child: ListTile(
+                                  contentPadding: EdgeInsets.zero,
+                                  leading: const Icon(
+                                    Icons.fingerprint_rounded,
+                                  ),
+                                  title: Text(
+                                    l10n.settingsRuntimeReplaceNodeIdentity,
                                   ),
                                 ),
                               ),
@@ -1645,7 +1729,13 @@ class _DeviceSpaceOverviewCard extends StatelessWidget {
   }
 }
 
-enum _DeviceSpaceMenuAction { rename, resetTransactions, leave }
+enum _DeviceSpaceMenuAction {
+  renameDevice,
+  rename,
+  resetTransactions,
+  replaceNodeIdentity,
+  leave,
+}
 
 class _DeviceSpaceIdentityChip extends StatefulWidget {
   const _DeviceSpaceIdentityChip({required this.onTap});
@@ -1888,9 +1978,11 @@ class _SectionCard extends StatelessWidget {
 }
 
 /// Collects the replacement name while owning the text controller lifecycle.
-class _RenameCurrentDeviceSpaceDialog extends StatefulWidget {
+class _RenameDialog extends StatefulWidget {
   /// Creates a dialog initialized with the current device space name.
-  const _RenameCurrentDeviceSpaceDialog({required this.initialName});
+  const _RenameDialog({required this.initialName, required this.deviceId});
+
+  final String? deviceId;
 
   final String initialName;
 
@@ -1898,22 +1990,22 @@ class _RenameCurrentDeviceSpaceDialog extends StatefulWidget {
   static Future<String?> show(
     BuildContext context, {
     required String initialName,
+    required String? deviceId,
   }) {
     return showDialog<String>(
       context: context,
-      builder: (_) => _RenameCurrentDeviceSpaceDialog(initialName: initialName),
+      builder: (_) =>
+          _RenameDialog(initialName: initialName, deviceId: deviceId),
     );
   }
 
   /// Creates the state that owns the name input controller.
   @override
-  State<_RenameCurrentDeviceSpaceDialog> createState() =>
-      _RenameCurrentDeviceSpaceDialogState();
+  State<_RenameDialog> createState() => _RenameDialogState();
 }
 
 /// Owns the name input controller until the dialog route is removed.
-class _RenameCurrentDeviceSpaceDialogState
-    extends State<_RenameCurrentDeviceSpaceDialog> {
+class _RenameDialogState extends State<_RenameDialog> {
   late final TextEditingController _controller;
 
   /// Initializes the controller from the displayed space name.
@@ -1930,9 +2022,18 @@ class _RenameCurrentDeviceSpaceDialogState
     super.dispose();
   }
 
+  /// Applies the core's Unicode scalar limit even for multi-codepoint emoji.
+  bool get _valid {
+    final value = _controller.text.trim();
+    return value.isNotEmpty &&
+        (widget.deviceId == null || value.runes.length <= 64);
+  }
+
   /// Closes the dialog with the trimmed input value.
   void _submit() {
-    Navigator.of(context).pop(_controller.text.trim());
+    if (!_valid) return;
+    final value = _controller.text.trim();
+    Navigator.of(context).pop(value);
   }
 
   /// Builds the editable device space name dialog.
@@ -1940,13 +2041,29 @@ class _RenameCurrentDeviceSpaceDialogState
   Widget build(BuildContext context) {
     final l10n = context.l10n;
     return AlertDialog(
-      title: Text(l10n.settingsRuntimeRenameSpace),
+      title: Text(
+        widget.deviceId != null
+            ? l10n.settingsRuntimeRenameDevice
+            : l10n.settingsRuntimeRenameSpace,
+      ),
       content: TextField(
         controller: _controller,
         autofocus: true,
-        maxLength: 80,
+        maxLength: widget.deviceId != null ? 64 : 80,
+        onChanged: (_) => setState(() {}),
         decoration: InputDecoration(
-          labelText: l10n.settingsRuntimeSpaceName,
+          prefixIcon: widget.deviceId == null
+              ? null
+              : Padding(
+                  padding: const EdgeInsets.all(6),
+                  child: _DeviceAvatar(
+                    deviceId: widget.deviceId!,
+                    name: _controller.text.trim(),
+                  ),
+                ),
+          labelText: widget.deviceId != null
+              ? l10n.settingsRuntimeDeviceName
+              : l10n.settingsRuntimeSpaceName,
           border: const OutlineInputBorder(),
         ),
         onSubmitted: (_) => _submit(),
@@ -1956,8 +2073,41 @@ class _RenameCurrentDeviceSpaceDialogState
           onPressed: () => Navigator.of(context).pop(),
           child: Text(l10n.cancel),
         ),
-        FilledButton(onPressed: _submit, child: Text(l10n.save)),
+        FilledButton(
+          onPressed: _valid ? _submit : null,
+          child: Text(l10n.save),
+        ),
       ],
+    );
+  }
+}
+
+/// Gives each device a stable hue and a monogram that follows its name.
+class _DeviceAvatar extends StatelessWidget {
+  const _DeviceAvatar({required this.deviceId, required this.name});
+
+  final String deviceId;
+  final String name;
+
+  /// Derives the same color on native and web hosts without a platform hash.
+  @override
+  Widget build(BuildContext context) {
+    final seed = deviceId.codeUnits.fold<int>(
+      0,
+      (h, c) => (h * 31 + c) % 65521,
+    );
+    return ExcludeSemantics(
+      child: CircleAvatar(
+        radius: 20,
+        backgroundColor: HSLColor.fromAHSL(
+          1,
+          (seed % 360).toDouble(),
+          .54,
+          .32,
+        ).toColor(),
+        foregroundColor: Colors.white,
+        child: Text(name.characters.take(1).toString().toUpperCase()),
+      ),
     );
   }
 }
@@ -1968,6 +2118,7 @@ class _RenameCurrentDeviceSpaceDialogState
 /// overflow menu depends on the local identity's device capabilities.
 class _DeviceSpaceRow extends StatelessWidget {
   const _DeviceSpaceRow({
+    required this.deviceId,
     required this.leading,
     required this.title,
     required this.identity,
@@ -1978,6 +2129,7 @@ class _DeviceSpaceRow extends StatelessWidget {
     required this.onTap,
   });
 
+  final String deviceId;
   final Widget leading;
   final String title;
   final String? identity;
@@ -2007,7 +2159,19 @@ class _DeviceSpaceRow extends StatelessWidget {
           padding: const EdgeInsets.fromLTRB(12, 8, 6, 8),
           child: Row(
             children: <Widget>[
-              leading,
+              Stack(
+                alignment: AlignmentDirectional.bottomEnd,
+                children: [
+                  _DeviceAvatar(deviceId: deviceId, name: title),
+                  CircleAvatar(
+                    backgroundColor: colorScheme.surface,
+                    radius: 9,
+                    child: FittedBox(
+                      child: SizedBox.square(dimension: 24, child: leading),
+                    ),
+                  ),
+                ],
+              ),
               const SizedBox(width: 12),
               Expanded(
                 child: Column(

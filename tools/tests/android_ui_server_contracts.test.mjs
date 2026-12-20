@@ -79,16 +79,43 @@ test('Root and Shizuku use the existing Host shell identity boundary before the 
 
 test('the tmp process owns direct Surfaces and preserves full native event streams', () => {
   const directory = new URL(payload + 'src/main/java/app/operit/uiserver/', root);
-  const java = readdirSync(directory).filter(name => name.endsWith('.java') && name !== 'ShellUiAutomation.java')
+  const java = readdirSync(directory).filter(name => name.endsWith('.java') && !['ShellUiAutomation.java', 'DisplayOutput.java'].includes(name))
     .map(name => readFileSync(new URL(name, directory), 'utf8')).join('\n');
   assert.doesNotMatch(java, /MediaCodec|ImageReader|Bitmap|VideoSink|Base64/);
-  assert.match(java, /createVirtualDisplay\([\s\S]*?holder\.getSurface\(\), flags\)/);
+  assert.match(java, /createVirtualDisplay\([\s\S]*?output\.surface\(\), flags\)/);
   assert.match(java, /MotionEvent\.obtain\(original\)/);
   assert.match(java, /event\.transform\(matrix\)/);
   assert.match(java, /setDisplay\.invoke\(event, displayId\)/);
   assert.match(java, /ACTION_DOWN, KeyEvent\.ACTION_UP/);
   assert.match(java, /setDisplayImePolicy/);
   assert.match(java, /setShouldShowIme/);
+});
+
+test('hosted output survives preview destruction without CPU pixel transport or display replacement', () => {
+  const window = source(payload + 'src/main/java/app/operit/uiserver/DisplayWindow.java');
+  const output = source(payload + 'src/main/java/app/operit/uiserver/DisplayOutput.java');
+  assert.match(output, /ImageFormat\.PRIVATE, 2, HardwareBuffer\.USAGE_GPU_SAMPLED_IMAGE/);
+  assert.match(output, /image\.close\(\)/);
+  assert.doesNotMatch(output, /getPlanes|getHardwareBuffer|Bitmap|ByteBuffer|USAGE_CPU/);
+  assert.match(output, /transaction\.reparent\(mirror, parent\)\.setVisibility\(mirror, true\)\.apply\(\)/);
+  assert.match(window, /output\.attachPreview\(displayId\(\), surface\.getSurfaceControl\(\)\)/);
+  const destroy = window.slice(window.indexOf('void surfaceDestroyed'), window.indexOf('/** Starts or brings'));
+  assert.match(destroy, /output\.detachPreview\(\)/);
+  assert.doesNotMatch(window, /display\.setSurface\(/);
+  assert.doesNotMatch(destroy, /display\.release|output\.close/);
+});
+
+test('screen-off sessions share asynchronous power ownership and preserve secure keyguard policy', () => {
+  const power = source(payload + 'src/main/java/app/operit/uiserver/ShellDisplayPower.java');
+  const main = source(payload + 'src/main/java/app/operit/uiserver/UiServerMain.java');
+  assert.match(power, /primary\.getState\(\) == Display\.STATE_OFF/);
+  assert.match(power, /dark && keyguard\.isKeyguardLocked\(\) && !keyguard\.isKeyguardSecure\(\)/);
+  assert.match(power, /main\.postDelayed\(poll, 32\)/);
+  assert.doesNotMatch(power, /Thread\.sleep|\.await\(|synchronized/);
+  assert.match(main, /case "prepare_surface_video": case "check_surface_video": lease = "video"/);
+  assert.match(main, /displayPower\.release\("manual"\)/);
+  assert.match(main, /displayPower\.release\("video"\)/);
+  assert.match(main, /displayPower\.close\(/);
 });
 
 test('nonce, caller identity and Binder death bind all windows to one live owner', () => {
@@ -192,6 +219,36 @@ test('authorized shell automation uses a private streamed endpoint and never req
   assert.match(setup, /if \(hasPrivilegedAutomation\(\)\) \{ complete\(null\); return \}/);
   assert.match(main, /ParcelFileDescriptor\.createPipe\(\)/);
   assert.match(main, /\? captureWorker : automationWorker/);
+});
+
+test('one page read waits only for a live virtual display to publish its next root', () => {
+  const main = source(payload + 'src/main/java/app/operit/uiserver/UiServerMain.java');
+  const shell = source(payload + 'src/main/java/app/operit/uiserver/ShellUiAutomation.java');
+  const read = shell.slice(shell.indexOf('JSONObject pageSnapshot('), shell.indexOf('private AccessibilityNodeInfo root('));
+  assert.match(read, /hosted = id == null && display != Display\.DEFAULT_DISPLAY/);
+  assert.match(read, /hosted && screen == null/);
+  assert.match(read, /root\.getBoundsInScreen\(bounds\)/);
+  assert.match(read, /metrics\.widthPixels, metrics\.heightPixels\)\.contains\(bounds\)/);
+  assert.match(read, /Build\.VERSION\.SDK_INT >= 34\) semantic\(\)\.clearCache\(\)/);
+  assert.ok(read.indexOf('contains(bounds)') < read.indexOf('node(root, target.origin)'));
+  assert.match(read, /selectWindow\(windows, id, display\)/);
+  assert.match(read, /window\.getRoot\(\)/);
+  assert.equal(read.match(/windows\(\)/g)?.length, 1);
+  assert.equal(read.match(/if \(hosted\) return null/g)?.length, 2);
+  assert.match(main, /"get_page_info"\.equals\(request\.optString\("operation"\)\)/);
+  const pending = main.slice(main.indexOf('private void schedulePage('), main.indexOf('private void automationResponse('));
+  assert.match(pending, /SystemClock\.uptimeMillis\(\) >= deadline/);
+  assert.match(pending, /main\.postDelayed\(\(\) -> schedulePage\(request, output, lease, deadline\)/);
+  assert.doesNotMatch(pending, /Thread\.sleep|automation\.execute/);
+});
+
+test('a shell tap posts an ordered down and up without a hold interval', () => {
+  const shell = source(payload + 'src/main/java/app/operit/uiserver/ShellUiAutomation.java');
+  const gesture = shell.slice(shell.indexOf('private void gesture('), shell.indexOf('private void touch('));
+  const tap = gesture.slice(gesture.indexOf('if (operation.equals("tap"))'), gesture.indexOf('long duration ='));
+  assert.match(tap, /ACTION_DOWN, down, start\[0\], start\[1\][\s\S]+ACTION_UP, down, start\[0\], start\[1\][\s\S]+return;/);
+  assert.doesNotMatch(tap, /sleep|wait\(/);
+  assert.match(gesture, /swipe \? parameters\.getLong\("duration"\) : 600/);
 });
 
 test('shell input preserves exact displays, native hover and physical state without an accessibility gesture dependency', () => {

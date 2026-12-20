@@ -22,6 +22,11 @@ impl VisualFileSystem {
         Ok(crate::FileChanges::subscribe(self.resolvePath(root)?.physicalPath, changed))
     }
 
+    /// Identifies namespace-only directories whose children are provided by the VFS mapper.
+    pub fn isVirtualDirectory(&self, path: &str) -> Result<bool, String> {
+        Ok(self.mapper.virtualDirectoryEntries(path)?.is_some())
+    }
+
     /// Validates a virtual address at the backend boundary without exposing its locator.
     pub fn validatePath(&self, path: &str, parameter: &str) -> Result<(), String> {
         let resolved = self.resolvePath(path)?;
@@ -111,6 +116,11 @@ impl VisualFileSystem {
         Self { host, mapper, protectInternalWrites: false }
     }
 
+    /// Protects an active scratch file from manual cache cleanup until its owner releases it.
+    pub fn stageCacheFile(&self, path: &str) -> Result<crate::FileCache::PendingFile, String> {
+        Ok(crate::FileCache::PendingFile::new(self.resolveWritePath(path)?.physicalPath))
+    }
+
     /// Restricts AI tool mutations while retaining the owning runtime's mappings.
     pub fn forAiTools(mut self) -> Self {
         self.protectInternalWrites = true;
@@ -147,6 +157,19 @@ impl VisualFileSystem {
         path: &str,
     ) -> Result<String, String> {
         self.resolvePath(path)?.terminalDirectory(host)
+    }
+
+    /// Returns the guest path and the native binding, if the profile requested one.
+    pub fn terminalWorkspace(
+        &self, host: &dyn operit_host_contract::TerminalHost, terminal: &str, kind: &str, path: &str, primary: bool,
+    ) -> operit_host_contract::HostResult<(String, Option<String>)> {
+        let native = std::cell::Cell::new(None);
+        let guest = host.resolveWorkspaceDirectory(terminal, kind, path, primary, &|directory| {
+            let resolved = self.resolvePath(directory).map_err(operit_host_contract::HostError::new)?;
+            native.set(resolved.nativePath().ok());
+            Ok(resolved.physicalPath)
+        })?;
+        Ok((guest, native.into_inner()))
     }
 
     /// Checks workspace containment using canonical mount identities within this VFS.

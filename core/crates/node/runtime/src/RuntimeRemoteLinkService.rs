@@ -39,10 +39,9 @@ use crate::NodeSpaceService::space_join;
 const REMOVAL_NOTICE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 /// Total budget for the whole notice phase; partial delivery stays best-effort.
 const REMOVAL_NOTICES_BUDGET: std::time::Duration = std::time::Duration::from_secs(8);
-/// Bounds file preparation without committing execution ownership on timeout.
-const CORE_ROUTE_FILES_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+/// Bounds the sync exchange and subscription before committing ownership.
+const CORE_ROUTE_SYNC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 const CORE_ROUTE_SYNC_PAGE_LIMIT: usize = 512;
-const CORE_ROUTE_FILE_RETRY_DELAY_MS: u64 = 500;
 
 /// 已配对设备的展示投影；不暴露底层会话、端点或传输选择。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -343,6 +342,20 @@ impl RuntimeRemoteLinkService {
         Ok(info)
     }
 
+    /// Renames only this device, retaining hardware metadata and pairing identity.
+    pub fn renameCurrentDevice(&self, name: String) -> Result<String, String> {
+        let profile = self.spaceStore.deviceProfile(&self.nodeRouter.localNodeId())?
+            .ok_or("Current device profile is not initialized")?;
+        let info = self.updateDeviceInfo(LinkDeviceInfo {
+            platform: profile.platform,
+            model: profile.model,
+            customName: Some(name.trim().to_owned()),
+            pairingIncarnation: profile.pairingIncarnation,
+        })?;
+        Ok(info.displayName())
+    }
+
+    /// Publishes the host metadata and effective device name to the Space.
     fn writeDeviceProfile(&self, info: &LinkDeviceInfo) -> Result<(), String> {
         self.spaceStore.writeLocalDeviceProfile(info.displayName(), info.platform.clone(),
             info.model.clone(), operit_runtime::CORE_VERSION.to_string(),
@@ -973,6 +986,7 @@ impl RuntimeRemoteLinkService {
                         deviceInfo: LinkDeviceInfo {
                             platform: String::new(),
                             model: peer.displayName.clone(),
+                            customName: None,
                             pairingIncarnation: peer.pairingIncarnation.clone(),
                         },
                         inbound: peer.inbound,
@@ -1185,10 +1199,10 @@ impl RuntimeRemoteLinkService {
                 "route_change.offline_takeover chatId={chatId} previousOwner={} target={targetNodeId} generation={}",
                 currentBinding.nodeId, currentBinding.generation));
         } else {
-            crate::host_time::timeout(CORE_ROUTE_FILES_TIMEOUT,
-                Box::pin(self.prepareRouteFiles(&chatId, &currentBinding.nodeId, &targetNodeId)))
+            crate::host_time::timeout(CORE_ROUTE_SYNC_TIMEOUT,
+                Box::pin(self.prepareRouteMetadata(&chatId, &currentBinding.nodeId, &targetNodeId)))
                 .await.map_err(|error| format!(
-                    "Core switch aborted before changing chat ownership: target files were not ready within {} seconds ({error}). Check source connectivity and file sync policy, then retry.", CORE_ROUTE_FILES_TIMEOUT.as_secs()))??;
+                    "Core switch aborted before changing chat ownership: route synchronization timed out after {} seconds ({error}).", CORE_ROUTE_SYNC_TIMEOUT.as_secs()))??;
         }
 
         let commit = bindingStore.compareAndSet(&chatId, &currentBinding.nodeId, &targetNodeId)?;
@@ -1255,46 +1269,33 @@ impl RuntimeRemoteLinkService {
         lifecycleResult
     }
 
-    /// Metadata must arrive before subscribing, and all tracked chat files must
-    /// materialize before execution ownership moves. External mounts retain their
-    /// original node-qualified addresses; they are never copied by this step.
+    /// Require the chat's file metadata, leaving body transfers to the target's subscription.
     #[allow(non_snake_case)]
-    async fn prepareRouteFiles(&self, chatId: &str, owner: &str, target: &str) -> Result<(), String> {
+    async fn prepareRouteMetadata(&self, chatId: &str, owner: &str, target: &str) -> Result<(), String> {
         let local = self.nodeRouter.localNodeId();
         let args = serde_json::json!({"chatId":chatId});
         let mut required: operit_store::SyncOperationStore::SyncReceipt = self.callRouteFileSync(
             &local, PeerSyncMethod::SyncChatFileBoundary, args.clone()).await?;
-        let mut peers = BTreeSet::new();
-        for node in [owner, target] {
-            if node != local && self.networkControlStore.nodeHasCapability(node, "storage.provide", None)? {
-                peers.insert(node);
-            }
-        }
-        if owner != local && peers.contains(owner) {
-            required.merge(self.callRouteFileSync(owner, PeerSyncMethod::SyncChatFileBoundary, args.clone()).await?);
-        }
+        // Receive the owner's edits before forwarding them to a remote target.
         let sync = self.persistenceSyncService();
-        for peer in &peers {
-            Box::pin(sync.synchronizeReachablePeerForReason((*peer).to_string(), CORE_ROUTE_SYNC_PAGE_LIMIT, "route_change_metadata")).await?;
-        }
-        loop {
-            let pending: usize = self.callRouteFileSync(target,
-                PeerSyncMethod::SyncPrepareChatFiles, args.clone()).await?;
-            // An empty target inventory is not proof of readiness when the
-            // metadata exchange failed. Require the captured source boundary too.
-            if pending == 0 && self.routeSyncClock(target).await?.includes(&required) {
-                return Ok(());
+        let mut peers = vec![owner, target];
+        peers.dedup();
+        for peer in peers {
+            if peer == local || !self.networkControlStore.nodeHasCapability(peer, "storage.provide", None)? { continue; }
+            if peer == owner {
+                required.merge(self.callRouteFileSync(owner, PeerSyncMethod::SyncChatFileBoundary, args.clone()).await?);
             }
+            Box::pin(sync.synchronizeReachablePeerForReason(peer.to_string(), CORE_ROUTE_SYNC_PAGE_LIMIT, "route_change_metadata")).await?;
+        }
+        let pending: usize = self.callRouteFileSync(target, PeerSyncMethod::SyncPrepareChatFiles, args).await?;
+        if !self.routeSyncClock(target).await?.includes(&required) {
+            return Err("Core switch aborted: target is missing chat file metadata".into());
+        }
+        if pending > 0 {
             operit_util::AppLogger::AppLogger::trace("CoreRouteTrace", &format!(
-                "route_change.files_pending chatId={chatId} target={target} count={}", pending));
-            if peers.is_empty() {
-                return Err(format!("Core switch aborted: {} chat files are not materialized; check sync policy and source availability", pending));
-            }
-            for peer in &peers {
-                Box::pin(sync.synchronizeReachablePeerForReason((*peer).to_string(), CORE_ROUTE_SYNC_PAGE_LIMIT, "route_change_files")).await?;
-            }
-            defaultHostRuntimeTaskSchedulerHost().waitForHostRuntimeDelay(CORE_ROUTE_FILE_RETRY_DELAY_MS).await.map_err(|e|e.to_string())?;
+                "route_change.files_deferred chatId={chatId} target={target} count={pending}"));
         }
+        Ok(())
     }
 
     #[allow(non_snake_case)]

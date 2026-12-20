@@ -63,6 +63,7 @@ impl ToolRuntimeSupportService {
             coreNodeToolRuntime: RwLock::new(None),
             deviceToolRuntime: OnceLock::new(),
             coreRouteChangeHandler: RwLock::new(None),
+            coreLinkCommandHandler: OnceLock::new(),
         })
     }
 }
@@ -75,6 +76,7 @@ struct RuntimeToolBindings {
 
 /// Bridges tool-owned interfaces to runtime-owned managers and registries.
 pub struct RuntimeToolSupport {
+    coreLinkCommandHandler: OnceLock<operit_tools::runtime_support::CoreLinkCommandHandler>,
     preparedChatDelivery: crate::services::PreparedChatDeliveryService::PreparedChatDeliveryService,
     hostManager: operit_host_api::HostManager::HostManager,
     chatRuntimeHolder: Arc<AsyncMutex<ChatRuntimeHolder>>,
@@ -247,6 +249,19 @@ impl RuntimeToolSupport {
 }
 
 impl ToolRuntimeSupport for RuntimeToolSupport {
+    /// Installs the live command handler once when the owning Core is composed.
+    fn bindCoreLinkCommandHandler(&self, handler: operit_tools::runtime_support::CoreLinkCommandHandler) -> Result<(), String> {
+        self.coreLinkCommandHandler.set(handler).map_err(|_| "Core network command handler is already installed".into())
+    }
+
+    /// Keeps network mutations on the same Core services used by the UI and routing.
+    fn executeCoreLinkCommand(&self, args: Vec<String>, json: bool) -> ToolRuntimeSupportFuture<'_, Result<String, String>> {
+        Box::pin(async move {
+            let handler = self.coreLinkCommandHandler.get().ok_or("Core network commands are not initialized")?;
+            handler(args, json).await
+        })
+    }
+
     /// Shares the same identity-bound repository used by chat execution.
     fn chatHistoryManager(&self) -> Result<operit_store::repository::ChatHistoryManager::ChatHistoryManager, String> {
         self.runtimeChatHistoryManager().cloned()
@@ -413,11 +428,21 @@ impl ToolRuntimeSupport for RuntimeToolSupport {
         &self,
     ) -> Result<Vec<operit_plugin_sdk::js_sdk::models::ModelsSummary>, String>
     {
-        let summaries = self.modelConfigManager()
+        let manager = self.modelConfigManager();
+        let bindings = crate::data::preferences::FunctionalConfigManager::FunctionalConfigManager::forModelConfig(manager.clone())
+            .effectiveBindings().map_err(|error| error.to_string())?;
+        let summaries = manager
             .getAllModelSummaries()
             .map_err(|error| error.to_string())?;
-        serde_json::from_value(serde_json::to_value(summaries).map_err(|error| error.to_string())?)
-            .map_err(|error| error.to_string())
+        let mut models: Vec<operit_plugin_sdk::js_sdk::models::ModelsSummary> =
+            serde_json::from_value(serde_json::to_value(summaries).map_err(|error| error.to_string())?)
+                .map_err(|error| error.to_string())?;
+        for model in &mut models {
+            model.functions = Some(bindings.iter().filter(|(_, binding)| {
+                model.providerId == binding.providerId && model.modelId == binding.modelId
+            }).map(|(role, _)| (*role).to_owned()).collect());
+        }
+        Ok(models)
     }
 
     /// Synthesizes speech with the selected provider and waits for its audio.
@@ -747,6 +772,7 @@ impl ToolRuntimeSupport for RuntimeToolSupport {
         Box::pin(async move {
             let output = self
                 .callChatModel(RuntimeChatCallRequest {
+                    snapshots: None,
                     functionType: FunctionType::CHAT,
                     turns: vec![
                         PromptTurn { parts: Vec::new(),
@@ -1108,6 +1134,8 @@ impl ToolRuntimeSupport for RuntimeToolSupport {
                 provider.provider_model()
             };
             let startedAtMs = operit_host_api::TimeUtils::currentTimeMillis();
+            // Snapshots control delivery to the caller, independently of provider streaming.
+            let stream = true;
             let mut firstOutputAtMs = None::<i64>;
             let mut response = {
                 let mut provider = aiService.lock().await;
@@ -1120,7 +1148,7 @@ impl ToolRuntimeSupport for RuntimeToolSupport {
                             modelConfig.thinkingLevel,
                             request.enableThinking,
                         ),
-                        stream: false,
+                        stream,
                         available_tools: Vec::new(),
                         preserve_think_in_history: true,
                         enable_retry: false,
@@ -1140,7 +1168,17 @@ impl ToolRuntimeSupport for RuntimeToolSupport {
             let mut eventError = None;
             response.collect(&mut |event| {
                 if event.has_model_output() && firstOutputAtMs.is_none() { firstOutputAtMs = Some(operit_host_api::TimeUtils::currentTimeMillis()); }
-                if eventError.is_none() { eventError = state.apply(&event).err(); }
+                if eventError.is_some() { return; }
+                eventError = state.apply(&event).err();
+                if let Some(snapshots) = &request.snapshots {
+                    if eventError.is_some() { return; }
+                    let text: String = state.parts().iter()
+                        .filter(|part| part.kind == operit_model::MessagePart::MessagePartKind::Markdown)
+                        .map(|part| part.content.as_str()).collect();
+                    if snapshots.borrow().as_ref() != Ok(&text) {
+                        let _ = snapshots.send_replace(Ok(text));
+                    }
+                }
             }).await;
             if let Some(error) = eventError { return Err(error); }
             let output = operit_model::MessagePartCodec::MessagePartCodec::assistantMarkup(state.parts());
@@ -1177,7 +1215,10 @@ impl ToolRuntimeSupport for RuntimeToolSupport {
                 let outputDurationMs = firstOutputAtMs
                     .map(|first| (completedAtMs - first).max(0))
                     .unwrap_or(0);
-                let (estimatedCost, currency) = match modelConfig.pricing.as_ref().and_then(|pricing| {
+                let effectivePricing = operit_model::ProviderQuota::resolve_effective_model_pricing_now(
+                    &modelConfig,
+                );
+                let (estimatedCost, currency) = match effectivePricing.as_ref().and_then(|pricing| {
                     reportedUsage.as_ref().and_then(|usage| usage.estimated_cost(pricing))
                         .map(|cost| (cost, operit_model::ProviderQuota::pricing_currency_code(&pricing.currency).to_string()))
                 }) {
@@ -1209,7 +1250,7 @@ impl ToolRuntimeSupport for RuntimeToolSupport {
                             ),
                             estimatedCost,
                             currency,
-                            stream: false,
+                            stream,
                         },
                     )
                     .map_err(|error| error.to_string())?;

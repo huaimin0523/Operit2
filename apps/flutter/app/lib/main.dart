@@ -11,6 +11,7 @@ import 'package:operit_ui/operit_ui.dart'
     show prepareLiquidGlass, OperitDesignCaptureScope;
 
 import 'core/application/CoreApplicationService.dart';
+import 'core/application/WorkActivityPresentationService.dart';
 import 'core/application/OperitBuildIdentity.dart';
 import 'core/bridge/PlatformCoreProxy.dart';
 import 'ui/rescue/DataRescueApp.dart';
@@ -18,6 +19,7 @@ import 'core/errors/UnhandledErrorReporter.dart';
 import 'core/logging/ClientLogger.dart';
 import 'core/notifications/NotificationActivationService.dart';
 import 'core/host/IncomingAttachmentService.dart';
+import 'core/host/HostInteractionProfile.dart';
 import 'core/runtime/RuntimeBootstrapManager.dart';
 import 'ui/features/packages/screens/GitHubOAuthLoginCallback.dart';
 import 'ui/main/OperitApp.dart';
@@ -39,6 +41,7 @@ void main(List<String> arguments) async {
       final startupStopwatch = Stopwatch()..start();
       final bindingStopwatch = Stopwatch()..start();
       WidgetsFlutterBinding.ensureInitialized();
+      await HostInteraction.initialize();
       final launch =
           await platformCoreProxy.dataRescue({'operation': 'launchMode'})
               as Map;
@@ -55,6 +58,7 @@ void main(List<String> arguments) async {
             child: DataRescueApp(
               canStopNormalProcess: launch['canStopNormalProcess'] == true,
               canManageFiles: launch['canManageFiles'] == true,
+              canMoveSelectedFile: launch['canMoveSelectedFile'] == true,
             ),
           ),
         );
@@ -153,12 +157,10 @@ void main(List<String> arguments) async {
                   );
                   if (!clientOnly) {
                     await OperitKeepAlive.instance.initialize(
-                      const KeepAliveOptions(
+                      KeepAliveOptions(
                         applicationName: operitAppDisplayName,
                         androidServiceClassName: 'app.operit.OperitCoreService',
-                        openLabel: '打开 $operitAppDisplayName',
-                        exitKeepCoreLabel: '仅保留内核退出',
-                        exitLabel: '退出 $operitAppDisplayName',
+                        menuLabels: WorkActivityPresentationService.trayLabels,
                       ),
                     );
                   }

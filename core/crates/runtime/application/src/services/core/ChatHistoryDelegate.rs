@@ -480,10 +480,10 @@ impl ChatHistoryDelegate {
         message
     }
 
-    /// Applies one runtime mutation to a message in an already opened chat-scoped flow.
-    pub fn updateOpenedChatMessage<F>(&self, chatId: &str, timestamp: i64, update: F)
+    /// Mutates an open message atomically with respect to concurrent checkpoints and final commits.
+    pub fn updateOpenedChatMessage<F>(&self, chatId: &str, timestamp: i64, mut update: F)
     where
-        F: FnOnce(&mut ChatMessage),
+        F: FnMut(&mut ChatMessage),
     {
         let flow = self
             .chatMessageFlowsByChatId
@@ -494,14 +494,11 @@ impl ChatHistoryDelegate {
         let Some(flow) = flow else {
             return;
         };
-        let mut messages = flow.value();
-        if let Some(message) = messages
-            .iter_mut()
-            .find(|message| message.timestamp == timestamp)
-        {
-            update(message);
-            flow.set_value(messages);
-        }
+        flow.update(|messages| {
+            if let Some(message) = messages.iter_mut().find(|message| message.timestamp == timestamp) {
+                update(message);
+            }
+        });
     }
 
     /// Removes one message from an already opened chat-scoped flow.
@@ -1249,6 +1246,29 @@ impl ChatHistoryDelegate {
     /// Reloads the active display window for a chat.
     pub fn reloadChatMessagesSmart(&mut self, chatId: String) {
         self.reloadCurrentChatDisplayHistory(chatId);
+    }
+
+    /// Replaces cached message windows after a full restore, including unchanged chat IDs.
+    pub(crate) fn reloadRestoredChats(&mut self) -> Result<(), String> {
+        let current = self.currentChatIdFlow.value();
+        let opened = self.chatMessageFlowsByChatId.lock()
+            .map_err(|_| "Chat message flow registry is unavailable")?
+            .clone();
+        self.chatConfigurationsFlow.set_value(HashMap::new());
+        for (id, flow) in opened {
+            if current.as_ref() != Some(&id) {
+                flow.set_value(self.collectNewestDisplayPages(id, None)?);
+            }
+        }
+        if let Some(id) = current {
+            if self.chatHistoryManager.chatExists(id.clone()).map_err(|e| e.to_string())? {
+                self.clearCurrentChatHistoryInMemory();
+                self.openChatHistory(id, false)?;
+            } else {
+                self.clearDeletedChatState(id)?;
+            }
+        }
+        Ok(())
     }
 
     /// Refreshes one opened chat flow from the persisted database snapshot.
@@ -2274,6 +2294,16 @@ impl ChatHistoryDelegate {
         if isVisibleNewMessage {
             self.emitDisplayWindowState();
         }
+    }
+
+    /// Publishes the stored switch at its reserved position without issuing a second user receipt.
+    pub(crate) fn commitSwitch(&self, chatId: &str, marker: ChatMessage) -> Result<ChatMessage, String> {
+        self.requireChatExists(chatId)?;
+        let committed = self.chatHistoryManager.addMessage(chatId.to_string(), marker)
+            .map_err(|error| error.to_string())?;
+        self.dispatchMessagePersisted(chatId, &committed);
+        self.publishChatMessage(chatId, committed.clone());
+        Ok(committed)
     }
 
     /// Persists one original user row, propagates storage errors, and returns its exact canonical committed identity.

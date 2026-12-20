@@ -3516,7 +3516,7 @@ checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
 
 [[package]]
 name = "operit-cli"
-version = "2.0.0-preview.53"
+version = "2.0.0-preview.54"
 dependencies = [
  "agent-client-protocol",
  "arboard",
@@ -3577,6 +3577,7 @@ dependencies = [
  "operit-host-api",
  "operit-local-models",
  "operit-model",
+ "operit-node-runtime",
  "operit-plugin-sdk",
  "operit-providers",
  "operit-runtime",
@@ -3584,17 +3585,18 @@ dependencies = [
  "operit-tools",
  "operit-util",
  "operit-vfs",
- "reqwest",
  "serde",
  "serde_json",
  "sha2",
  "tokio",
+ "uuid",
 ]
 
 [[package]]
 name = "operit-core-application"
 version = "0.1.0"
 dependencies = [
+ "operit-command-core",
  "operit-host-api",
  "operit-link",
  "operit-node-runtime",
@@ -3794,7 +3796,7 @@ dependencies = [
  "operit-host-local-inference",
  "operit-host-native-common",
  "operit-host-native-plugin-sdk-ipc",
- "portable-pty",
+ "operit-host-native-terminal",
  "regex",
  "reqwest",
  "serde",
@@ -4400,7 +4402,7 @@ dependencies = [
 
 [[package]]
 name = "operit-runtime"
-version = "2.0.0-preview.53"
+version = "2.0.0-preview.54"
 dependencies = [
  "aes",
  "arc-swap",

@@ -2,6 +2,7 @@
 
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show mapEquals;
 import 'package:flutter/material.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:xml/xml.dart' as xml;
@@ -152,11 +153,7 @@ class CustomXmlRenderer extends StatelessWidget {
       return pluginRender;
     }
     return _ToolPkgXmlRenderBridge(
-      key: ValueKey((
-        parsed.tagName,
-        ChatRuntimeScope.maybeOf(context),
-        ChatRuntimeScope.maybeChatIdOf(context),
-      )),
+      key: ValueKey((parsed.tagName, ChatRuntimeScope.maybeChatIdOf(context))),
       tagName: parsed.tagName,
       xmlContent: xmlContent,
       liveXmlSource: liveXmlSource,
@@ -390,19 +387,20 @@ class _ToolPkgXmlRenderBridge extends StatefulWidget {
 }
 
 class _ToolPkgXmlRenderBridgeState extends State<_ToolPkgXmlRenderBridge> {
-  static const GeneratedCoreProxyClients _clients = GeneratedCoreProxyClients(
-    ProxyCoreRuntimeBridge(),
-  );
+  late GeneratedCoreProxyClients _clients;
 
   late Future<Object?> _renderFuture;
   StreamSubscription<int>? _revisionSubscription;
   int _subscriptionGeneration = 0;
   int _renderGeneration = 0;
+  int _requestId = 0;
+  bool _unregistered = false;
 
   /// Loads the XML once and observes hooks even when none currently handle this tag.
   @override
   void initState() {
     super.initState();
+    _bindClients();
     _renderFuture = _loadRender();
     _subscribeToRegistry();
   }
@@ -411,16 +409,30 @@ class _ToolPkgXmlRenderBridgeState extends State<_ToolPkgXmlRenderBridge> {
   @override
   void didUpdateWidget(covariant _ToolPkgXmlRenderBridge oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.chatCore != widget.chatCore) {
+    // Generated proxy getters create a wrapper on each read. Compare the
+    // actual runtime and slot so a parent rebuild preserves the subscription.
+    final previous = oldWidget.chatCore;
+    final current = widget.chatCore;
+    final runtimeChanged =
+        previous?.bridge != current?.bridge ||
+        previous?.objectId != current?.objectId ||
+        !mapEquals(previous?.objectArgs, current?.objectArgs);
+    if (runtimeChanged) {
+      _bindClients();
       _subscribeToRegistry();
       _renderGeneration++;
     }
-    if (oldWidget.tagName != widget.tagName ||
-        oldWidget.xmlContent != widget.xmlContent ||
-        oldWidget.chatCore != widget.chatCore ||
-        oldWidget.chatId != widget.chatId) {
+    if (runtimeChanged ||
+        (!_unregistered && oldWidget.xmlContent != widget.xmlContent)) {
       _renderFuture = _loadRender();
     }
+  }
+
+  /// Keeps embedded plugin metadata, files and sessions on the chat's selected runtime bridge.
+  void _bindClients() {
+    _clients = GeneratedCoreProxyClients(
+      widget.chatCore?.bridge ?? const ProxyCoreRuntimeBridge(),
+    );
   }
 
   /// Invalidates cached XML output only after the runtime publishes committed hooks.
@@ -450,13 +462,22 @@ class _ToolPkgXmlRenderBridgeState extends State<_ToolPkgXmlRenderBridge> {
     super.dispose();
   }
 
-  /// Requests ToolPkg XML render output from the active Core runtime.
-  Future<Object?> _loadRender() {
-    return (widget.chatCore ?? _clients.chatRuntimeHolderMain).renderToolPkgXml(
-      tagName: widget.tagName,
-      xmlContent: widget.liveXmlSource?.readXml() ?? widget.xmlContent,
-      chatId: widget.chatId,
-    );
+  /// Only an explicit registry miss is independent of subsequent XML content.
+  Future<Object?> _loadRender() async {
+    final requestId = ++_requestId;
+    _unregistered = false;
+    final result = await (widget.chatCore ?? _clients.chatRuntimeHolderMain)
+        .renderToolPkgXml(
+          tagName: widget.tagName,
+          xmlContent: widget.liveXmlSource?.readXml() ?? widget.xmlContent,
+          chatId: widget.chatId,
+        );
+    if (requestId == _requestId &&
+        result is Map<String, Object?> &&
+        result['kind'] == 'unregistered') {
+      _unregistered = true;
+    }
+    return result;
   }
 
   /// Builds ToolPkg XML output when a hook handled the current tag.
@@ -498,7 +519,7 @@ class _ToolPkgXmlRenderBridgeState extends State<_ToolPkgXmlRenderBridge> {
                 : _requiredJsonObject(data['moduleSpec'], 'moduleSpec');
             return SelectionContainer.disabled(
               child: _ToolPkgXmlComposeDslRender(
-                key: ValueKey((containerPackageName, screen)),
+                key: ValueKey((containerPackageName, screen, _clients.bridge)),
                 clients: _clients,
                 containerPackageName: containerPackageName,
                 screen: screen,
@@ -733,8 +754,9 @@ class _ThinkPanel extends StatefulWidget {
   State<_ThinkPanel> createState() => _ThinkPanelState();
 }
 
-class _ThinkPanelState extends State<_ThinkPanel> {
-  late bool _expanded;
+class _ThinkPanelState extends State<_ThinkPanel>
+    with AutomaticKeepAliveClientMixin {
+  late bool _expanded = widget.initiallyExpanded;
   bool? _userOverride;
   late bool _bodyFullHeight;
   late final ScrollController _scrollController;
@@ -745,11 +767,13 @@ class _ThinkPanelState extends State<_ThinkPanel> {
   String? _collapsedText;
   final ThinkingPreviewBuffer _previewBuffer = ThinkingPreviewBuffer();
 
+  @override
+  bool get wantKeepAlive => _userOverride != null || _expanded;
+
   /// Initializes expansion, height, and scroll state.
   @override
   void initState() {
     super.initState();
-    _expanded = widget.initiallyExpanded;
     _bodyFullHeight = widget.fullHeight && widget.initiallyExpanded;
     _expandSession = _expanded ? 1 : 0;
     _scrollController = ChainedScrollController();
@@ -798,6 +822,7 @@ class _ThinkPanelState extends State<_ThinkPanel> {
       _collapsedText = _ParsedXml.from(source.readXml(), isClosed: false).body;
     }
     _expanded = expanded;
+    updateKeepAlive();
     _updateLiveSource();
   }
 
@@ -882,6 +907,7 @@ class _ThinkPanelState extends State<_ThinkPanel> {
   /// Builds the expandable thinking panel.
   @override
   Widget build(BuildContext context) {
+    super.build(context);
     final theme = Theme.of(context);
     final color = theme.colorScheme.secondary;
     final contentText = _collapsedText ?? widget.text;

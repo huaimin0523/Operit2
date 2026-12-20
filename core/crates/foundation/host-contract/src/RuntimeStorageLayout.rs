@@ -339,6 +339,10 @@ pub const RUNTIME_CLEAN_ON_EXIT: RuntimeStoragePathDefinition = RuntimeStoragePa
     RuntimeStorageOwnership::Ephemeral,
 );
 pub const RUNTIME_CLEAN_ON_EXIT_DIR_PATH: &str = RUNTIME_CLEAN_ON_EXIT.path;
+/// The cache budget belongs to the local device and stays outside the evictable tree.
+pub const FILE_CACHE_LIMIT: RuntimeStoragePathDefinition = RuntimeStoragePathDefinition::exact(
+    "runtime/config/file_cache_limit_mib.local", RuntimeStorageOwnership::CoreNode,
+);
 /// Owns verified self-update packages locally until the native installer consumes them.
 pub const RUNTIME_APPLICATION_UPDATES: RuntimeStoragePathDefinition = RuntimeStoragePathDefinition::tree(
     "runtime/temp/application_updates",
@@ -381,6 +385,8 @@ pub const RUNTIME_SYNC_PREFERENCES_PAYLOADS_DIR_PATH: &str = "runtime/sync/prefe
 pub const RUNTIME_MODEL_CONNECTION_TEST_CACHE_DIR_PATH: &str =
     "runtime/cache/model_connection_test";
 pub const RUNTIME_MODELS_DEV_CACHE_DIR_PATH: &str = "runtime/cache/models_dev";
+pub const RUNTIME_MARKET_CACHE: RuntimeStoragePathDefinition =
+    RuntimeStoragePathDefinition::tree("runtime/cache/market", RuntimeStorageOwnership::CoreNode);
 pub const RUNTIME_LOCAL_MODELS_DIR_PATH: &str = "runtime/models/local";
 pub const RUNTIME_LOCAL_ENGINES_DIR_PATH: &str = "runtime/models/local/engines";
 pub const RUNTIME_LOCAL_MODEL_MANIFESTS_DIR_PATH: &str = "runtime/models/local/manifests";
@@ -540,14 +546,18 @@ pub const FILE_TOOL_PROTECTED_DIR_PATHS: &[&str] = &[
 ];
 pub const MCP_CONFIG_PATH: &str = "runtime/extensions/device/mcp/mcp_config.json";
 pub const MCP_SERVER_STATUS_PATH: &str = "runtime/extensions/device/mcp/server_status.json";
+/// Active import databases must never be evicted by the file cache.
+pub const OPERIT1_STAGING: RuntimeStoragePathDefinition = RuntimeStoragePathDefinition::tree(
+    "runtime/temp/operit1_import", RuntimeStorageOwnership::Ephemeral,
+);
 pub const OPERIT1_SNAPSHOT_SQLITE_INSPECTION_PATH: &str =
-    "runtime/temp/clean_on_exit/operit1_snapshot_import.sqlite";
+    "runtime/temp/operit1_import/operit1_snapshot_import.sqlite";
 pub const OPERIT1_SNAPSHOT_SQLITE_INSPECTION_WAL_PATH: &str =
-    "runtime/temp/clean_on_exit/operit1_snapshot_import.sqlite-wal";
+    "runtime/temp/operit1_import/operit1_snapshot_import.sqlite-wal";
 pub const OPERIT1_SNAPSHOT_SQLITE_INSPECTION_SHM_PATH: &str =
-    "runtime/temp/clean_on_exit/operit1_snapshot_import.sqlite-shm";
+    "runtime/temp/operit1_import/operit1_snapshot_import.sqlite-shm";
 pub const OPERIT1_SNAPSHOT_OBJECTBOX_IMPORT_PATH: &str =
-    "runtime/temp/clean_on_exit/operit1_snapshot_objectbox.mdb";
+    "runtime/temp/operit1_import/operit1_snapshot_objectbox.mdb";
 
 /// Lists every runtime file path whose data ownership is explicitly declared.
 pub const RUNTIME_STORAGE_PATH_DEFINITIONS: &[RuntimeStoragePathDefinition] = &[
@@ -590,6 +600,7 @@ pub const RUNTIME_STORAGE_PATH_DEFINITIONS: &[RuntimeStoragePathDefinition] = &[
     RUNTIME_APPLICATION_ZOOM,
     APP_LANGUAGE_PREFERENCES,
     RUNTIME_MODEL_CONNECTION_TESTS,
+    RUNTIME_MARKET_CACHE,
     // Model weights, native runtimes and installation inventories belong to this node.
     RuntimeStoragePathDefinition::tree(RUNTIME_LOCAL_MODELS_DIR_PATH, RuntimeStorageOwnership::CoreNode),
     RuntimeStoragePathDefinition::exact(RUNTIME_LOCAL_MODEL_REGISTRY_PATH, RuntimeStorageOwnership::CoreNode),
@@ -609,6 +620,8 @@ pub const RUNTIME_STORAGE_PATH_DEFINITIONS: &[RuntimeStoragePathDefinition] = &[
     EXTENSIONS_PLUGIN_CONFIGS,
     EXTENSIONS_PLUGIN_DATA,
     RUNTIME_CLEAN_ON_EXIT,
+    OPERIT1_STAGING,
+    FILE_CACHE_LIMIT,
     RUNTIME_APPLICATION_UPDATES,
     RUNTIME_APPLICATION_UPDATE_BASES,
     RUNTIME_APPLICATION_UPDATE_STATE,
@@ -692,6 +705,10 @@ mod tests {
 
     #[test]
     fn resolves_registered_runtime_storage_ownership() {
+        assert_eq!(
+            runtimeStorageOwnership("runtime/cache/market/updated-v1-2.json").unwrap(),
+            RuntimeStorageOwnership::CoreNode
+        );
         assert_eq!(
             runtimeStorageOwnership(APP_LANGUAGE_PREFERENCES_PATH).unwrap(),
             RuntimeStorageOwnership::CoreNode

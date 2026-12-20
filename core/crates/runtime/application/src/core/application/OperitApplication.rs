@@ -16,6 +16,7 @@ use crate::plugins::toolpkg::ToolPkgChatComposerSlotBridge::ToolPkgChatComposerS
 use crate::plugins::toolpkg::ToolPkgHookBridgeSupport::ToolPkgBridgeRuntime;
 use crate::plugins::toolpkg::ToolPkgInputMenuToggleBridge::ToolPkgInputMenuToggleBridge;
 use crate::plugins::PluginRegistry::PluginRegistry;
+use crate::services::ChatBackupDirectoryService::{ChatBackupDirectoryService, ChatBackupPreview};
 use crate::services::ProviderCheckinService::ProviderCheckinService;
 use crate::services::ProviderRuntimeSupportService::ProviderRuntimeSupportService;
 use crate::services::ToolPkgProviderAuthService::ToolPkgProviderAuthService;
@@ -56,7 +57,7 @@ use operit_store::SyncOperationStore::{
     SyncOperationSemantics, SyncOperationStore, SyncReceipt,
 };
 use sha2::{Digest, Sha256};
-use operit_vfs::VfsPath;
+use crate::core::application::StorageUsage::{StorageUsage, StorageAction, StorageScanProgress, ScanMonitor};
 use operit_vfs::VisualFileSystem::VisualFileSystem;
 use operit_tools::runtime_support::ToolRuntimeDependencies;
 use operit_tools::tools::mcp_runtime::plugins::MCPStarter::MCPStarter;
@@ -117,6 +118,7 @@ pub struct OperitApplication {
     toolPkgProviderAuthService: ToolPkgProviderAuthService,
     pub initialized: bool,
     pub(super) applicationUpdate: super::ApplicationUpdate::ApplicationUpdateManager,
+    storageScan: ScanMonitor,
     extensionChanges: Option<operit_store::SyncAppliedChanges::SyncAppliedSubscription>,
     scheduledChatDelivery: Arc<crate::services::ToolRuntimeSupportService::RuntimeToolSupport>,
     hostRuntimeEventRegistration: Option<Arc<Mutex<Box<dyn HostRuntimeEventRegistration>>>>,
@@ -252,6 +254,7 @@ impl OperitApplication {
             .expect("new chat runtime holder must be unlocked") = initializedChatRuntimeHolder;
         Self {
             applicationUpdate: super::ApplicationUpdate::ApplicationUpdateManager::new(),
+            storageScan: ScanMonitor::new(),
             appStartupTimeMs: 0,
             hostManager,
             chatRuntimeHolder,
@@ -274,6 +277,7 @@ impl OperitApplication {
     pub fn sharedCoreCommandRuntime(&self) -> Self {
         Self {
             applicationUpdate: self.applicationUpdate.clone(),
+            storageScan: self.storageScan.clone(),
             appStartupTimeMs: self.appStartupTimeMs,
             hostManager: self.hostManager.clone(),
             chatRuntimeHolder: self.chatRuntimeHolder.clone(),
@@ -291,19 +295,6 @@ impl OperitApplication {
         }
     }
 
-    /// Removes files queued for cleanup through the configured file-system host.
-    #[allow(non_snake_case)]
-    fn cleanOnExitFiles(&self) -> Result<(), String> {
-        let fileSystem = self.runtimeFileSystem()?;
-        const CLEAN_ON_EXIT_PATH: &str = "/operitapp/data/temp/clean_on_exit";
-        fileSystem.makeDirectory(CLEAN_ON_EXIT_PATH, true)?;
-        for entry in fileSystem.listFiles(CLEAN_ON_EXIT_PATH)? {
-            let path = VfsPath::joinVfsPath(CLEAN_ON_EXIT_PATH, &entry.name)?;
-            fileSystem.deleteFile(&path, entry.isDirectory)?;
-        }
-        Ok(())
-    }
-
     /// Builds the virtual file system backed by the configured runtime hosts.
     fn runtimeFileSystem(&self) -> Result<VisualFileSystem, String> {
         self.hostManager.vfs()
@@ -317,6 +308,8 @@ impl OperitApplication {
     /// Initializes persistent stores, prompt managers, tool handlers, plugins, and runtime events.
     #[allow(non_snake_case)]
     pub fn onCreate(&mut self) -> Result<(), String> {
+        super::NodeIdentityReplacement::complete(self.hostManager.runtimeStorageHost.clone()
+            .ok_or("Runtime storage is required for node identity initialization")?)?;
         self.appStartupTimeMs = currentTimeMillis();
         AppLogger::v("OperitApplication", "runtime initialization start");
         if let Some(storage) = self.hostManager.runtimeStorageHost.clone() {
@@ -327,16 +320,12 @@ impl OperitApplication {
                 );
             }
         }
-        let cleanupStartedAt = currentTimeMillis();
         self.configureOpenMpEnvironment();
-        self.cleanOnExitFiles()?;
-        AppLogger::v(
-            "OperitApplication",
-            &format!(
-                "clean on-exit files done elapsedMs={}",
-                currentTimeMillis() - cleanupStartedAt
-            ),
-        );
+        self.cleanOnExitPath()?;
+        let cacheStorage = self.hostManager.runtimeStorageHost.clone().ok_or("Missing runtime storage")?;
+        if let Err(error) = operit_vfs::FileCache::FileCache::new(cacheStorage).and_then(|cache| cache.onStartup()) {
+            AppLogger::w("OperitApplication", &format!("Startup cache cleanup failed: {error}"));
+        }
         let databaseStartedAt = currentTimeMillis();
         self.ensureWorkManagerInitialized();
         AIMessageManager::initialize(&self.aiToolHandler());
@@ -1037,7 +1026,27 @@ impl OperitApplication {
         Ok(path.to_string_lossy().into_owned())
     }
 
-    /// Returns the directory used for files removed during clean-on-exit maintenance.
+    /// Observes actual file counts and bytes as the latest storage scan advances.
+    pub fn storageScanProgressFlow(&self) -> StateFlow<StorageScanProgress> {
+        self.storageScan.progress.clone()
+    }
+
+    /// Scans the local runtime and owned workspaces only on demand.
+    pub fn storageUsage(&self) -> impl std::future::Future<Output = Result<StorageUsage, String>> + 'static {
+        StorageAction::Inspect.run(&self.hostManager, self.storageScan.clone())
+    }
+
+    /// Updates the budget for the next launch without removing current downloads.
+    pub fn setFileCacheLimit(&self, limitMiB: i64) -> impl std::future::Future<Output = Result<StorageUsage, String>> + 'static {
+        StorageAction::Resize(limitMiB).run(&self.hostManager, self.storageScan.clone())
+    }
+
+    /// Clears disposable files only and refreshes the storage overview.
+    pub fn clearFileCache(&self) -> impl std::future::Future<Output = Result<StorageUsage, String>> + 'static {
+        StorageAction::Clear.run(&self.hostManager, self.storageScan.clone())
+    }
+
+    /// Returns the persistent, capacity-managed temporary file directory.
     #[allow(non_snake_case)]
     pub fn cleanOnExitPath(&self) -> Result<String, String> {
         let path = OperitPaths::cleanOnExitDir()?;
@@ -1126,6 +1135,12 @@ impl OperitApplication {
         Ok(serde_json::json!({"owners":owners,"files":files}))
     }
 
+    /// Stages a fresh local node identity for activation by the next application startup.
+    pub fn prepareNodeIdentityReplacement(&self) -> Result<String, String> {
+        super::NodeIdentityReplacement::prepare(self.hostManager.runtimeStorageHost.clone()
+            .ok_or("Runtime storage is required for node identity replacement")?)
+    }
+
     /// Compares the materialized datasets after their ordinary transaction exchange.
     pub fn syncConsistency(&self) -> Result<serde_json::Value, String> {
         self.consistencyManifest()
@@ -1152,7 +1167,7 @@ impl OperitApplication {
     }
 
     /// Explicit execution-device selection authorizes this chat's downloads.
-    /// The caller must keep the old Binding until the target reports no pending paths.
+    /// The pending count is diagnostic; the subscription outlives the handoff.
     #[allow(non_snake_case)]
     pub fn syncPrepareChatFiles(&self, chatId: String) -> Result<usize, String> {
         self.workspaceService().prepareChatFileSync(chatId)
@@ -1264,6 +1279,17 @@ impl OperitApplication {
             ),
         );
         Ok(serde_json::json!({ "applied": true }))
+    }
+
+    /// Installs the inspected file and refreshes open chat windows belonging to this runtime.
+    pub async fn restoreChatDatabase(&self, path: String, preview: ChatBackupPreview) -> Result<(), String> {
+        let backup = ChatBackupDirectoryService::getInstance(&self.hostManager)?;
+        let mut holder = self.chatRuntimeHolder.lock().await;
+        backup.restoreSelectedFile(path, preview)?;
+        for core in holder.cores.values_mut() {
+            core.chatHistoryDelegate.reloadRestoredChats()?;
+        }
+        Ok(())
     }
 
     /// Opens the database owned by this application, independent of process defaults.

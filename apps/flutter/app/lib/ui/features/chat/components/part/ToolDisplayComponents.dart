@@ -347,6 +347,7 @@ IconData toolDisplayIcon(String? icon) => switch (icon) {
   'file' => Icons.description_outlined,
   'folder' => Icons.folder_outlined,
   'edit' => Icons.edit_outlined,
+  'image' => Icons.image_outlined,
   'delete' => Icons.delete_outline,
   'search' => Icons.search,
   'terminal' => Icons.terminal,
@@ -442,9 +443,13 @@ class ToolCallRow extends StatefulWidget {
   State<ToolCallRow> createState() => _ToolCallRowState();
 }
 
-class _ToolCallRowState extends State<ToolCallRow> {
+class _ToolCallRowState extends State<ToolCallRow>
+    with AutomaticKeepAliveClientMixin {
   bool _expanded = false;
   bool _userToggled = false;
+
+  @override
+  bool get wantKeepAlive => _userToggled;
 
   @override
   void initState() {
@@ -464,6 +469,7 @@ class _ToolCallRowState extends State<ToolCallRow> {
 
   @override
   Widget build(BuildContext context) {
+    super.build(context);
     final presentation = widget.presentation;
     final theme = Theme.of(context);
     final l10n = context.l10n;
@@ -481,6 +487,16 @@ class _ToolCallRowState extends State<ToolCallRow> {
     final color = presentation.isSuccess == false
         ? theme.colorScheme.error
         : theme.colorScheme.onSurfaceVariant;
+
+    /// Toggles details through the same action for pointer and accessibility input.
+    void toggleDetails() {
+      setState(() {
+        _expanded = !_expanded;
+        _userToggled = true;
+      });
+      updateKeepAlive();
+    }
+
     final content = Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -490,13 +506,19 @@ class _ToolCallRowState extends State<ToolCallRow> {
           button: presentation.hasDetails,
           expanded: presentation.hasDetails ? _expanded : null,
           value: status,
+          hint: !presentation.hasDetails
+              ? null
+              : _expanded
+              ? l10n.toolDetailsCollapseHint
+              : l10n.toolDetailsExpandHint,
+          onExpand: presentation.hasDetails && !_expanded
+              ? toggleDetails
+              : null,
+          onCollapse: presentation.hasDetails && _expanded
+              ? toggleDetails
+              : null,
           child: InkWell(
-            onTap: presentation.hasDetails
-                ? () => setState(() {
-                    _expanded = !_expanded;
-                    _userToggled = true;
-                  })
-                : null,
+            onTap: presentation.hasDetails ? toggleDetails : null,
             child: Padding(
               padding: ChatActivityRowStyle.headerPadding,
               child: Row(

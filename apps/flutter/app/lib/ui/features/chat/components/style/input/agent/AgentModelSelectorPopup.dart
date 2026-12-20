@@ -213,10 +213,10 @@ class _AgentModelSelectorPopupState extends State<AgentModelSelectorPopup> {
           builder: (context, snapshot) {
             final Widget body;
             if (snapshot.hasError && snapshot.data == null) {
-              body = const Padding(
-                key: ValueKey<String>('error'),
-                padding: EdgeInsets.all(12),
-                child: Text('模型配置不可用，请检查当前会话的模型绑定。'),
+              body = Padding(
+                key: const ValueKey<String>('error'),
+                padding: const EdgeInsets.all(12),
+                child: Text(context.l10n.chatModelConfigUnavailableHint),
               );
             } else if (snapshot.data == null) {
               body = const _DelayedLoadingSpinner(
@@ -1021,9 +1021,9 @@ class _BoundModelSelection extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.start,
         mainAxisSize: MainAxisSize.min,
         children: [
-          const Text(
-            '当前会话模型',
-            style: TextStyle(fontWeight: OperitFontWeight.bold),
+          Text(
+            context.l10n.chatCurrentSessionModel,
+            style: const TextStyle(fontWeight: OperitFontWeight.bold),
           ),
           for (final participant in selection.participants) ...[
             const SizedBox(height: 8),
@@ -2233,14 +2233,14 @@ void prewarmAgentModelSelectorData(
   GeneratedCoreProxyClients clients,
   String? chatId, {
   bool forceRefresh = false,
+  Future<ChatModelSelection>? selection,
 }) {
-  unawaited(
-    _fetchAndCacheAgentModelSelectorData(
-      clients,
-      chatId,
-      forceRefresh: forceRefresh,
-    ).then((_) {}, onError: (_) {}),
-  );
+  _fetchAndCacheAgentModelSelectorData(
+    clients,
+    chatId,
+    forceRefresh: forceRefresh,
+    selection: selection,
+  ).ignore();
 }
 
 /// Shares one load and keeps cleanup on the same Future observed by its caller.
@@ -2248,18 +2248,19 @@ Future<_AgentModelSelectorData> _fetchAndCacheAgentModelSelectorData(
   GeneratedCoreProxyClients clients,
   String? chatId, {
   bool forceRefresh = false,
+  Future<ChatModelSelection>? selection,
 }) {
   final cache = _cacheFor(clients);
-  if (!forceRefresh) {
-    final existing = cache.inFlight[chatId];
-    if (existing != null) {
-      return existing;
-    }
-  }
+  final existing = cache.inFlight[chatId];
+  if (!forceRefresh && existing != null) return existing;
+  final catalog = ToolPkgChatUiCatalog(clients: clients);
+  final binding = selection ?? catalog.loadModelSelection(chatId: chatId);
   late final Future<_AgentModelSelectorData> future;
-  future = _loadAgentModelSelectorData(clients, chatId)
+  future = _loadAgentModelSelectorData(clients, binding)
       .then((data) {
-        cache.entries[chatId] = data;
+        if (identical(cache.inFlight[chatId], future)) {
+          cache.entries[chatId] = data;
+        }
         return data;
       })
       .whenComplete(() {
@@ -2273,10 +2274,10 @@ Future<_AgentModelSelectorData> _fetchAndCacheAgentModelSelectorData(
 /// Loads selectable models even when the current binding no longer exists.
 Future<_AgentModelSelectorData> _loadAgentModelSelectorData(
   GeneratedCoreProxyClients clients,
-  String? chatId,
+  Future<ChatModelSelection> pending,
 ) async {
   final results = await Future.wait<Object?>(<Future<Object?>>[
-    ToolPkgChatUiCatalog(clients: clients).loadModelSelection(chatId: chatId),
+    pending,
     clients.preferencesModelConfigManager.getProviderProfiles(),
     clients.preferencesModelConfigManager.getAllModelSummaries(),
   ]);

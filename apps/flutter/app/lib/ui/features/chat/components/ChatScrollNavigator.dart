@@ -4,6 +4,7 @@ import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/gestures.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:operit_ui/operit_ui.dart' show OperitFontWeight;
 
@@ -88,7 +89,7 @@ class ChatScrollNavigator extends StatefulWidget {
   final List<ChatUiMessage> messages;
   final String? currentChatId;
   final ScrollController scrollController;
-  final Map<int, ChatScrollMessageAnchor> messageAnchors;
+  final ValueListenable<Map<int, ChatScrollMessageAnchor>> messageAnchors;
   final double viewportHeight;
   final bool autoScrollToBottom;
   final bool hasNewerDisplayHistory;
@@ -114,12 +115,17 @@ class _ChatScrollNavigatorState extends State<ChatScrollNavigator> {
   int? _hoveredEntryIndex;
   double _hoveredEntryCenter = 0;
   int _locatorLoadGeneration = 0;
+  int? _activeTimestamp;
 
   /// Loads global index metadata and bounded previews through the dedicated index API.
   @override
   void initState() {
     super.initState();
     widget.messageNavigation?.addListener(_onMessageNavigation);
+    widget.scrollController.addListener(_updateActiveMessage);
+    widget.messageAnchors.addListener(_updateActiveMessage);
+    _activeTimestamp = _resolveActiveTimestamp();
+    _scheduleActiveMessageUpdate();
     _loadLocatorEntries();
   }
 
@@ -127,6 +133,19 @@ class _ChatScrollNavigatorState extends State<ChatScrollNavigator> {
   @override
   void didUpdateWidget(ChatScrollNavigator oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.scrollController != widget.scrollController) {
+      oldWidget.scrollController.removeListener(_updateActiveMessage);
+      widget.scrollController.addListener(_updateActiveMessage);
+    }
+    if (oldWidget.messageAnchors != widget.messageAnchors) {
+      oldWidget.messageAnchors.removeListener(_updateActiveMessage);
+      widget.messageAnchors.addListener(_updateActiveMessage);
+    }
+    _activeTimestamp = _resolveActiveTimestamp();
+    if (oldWidget.scrollController != widget.scrollController ||
+        oldWidget.viewportHeight != widget.viewportHeight) {
+      _scheduleActiveMessageUpdate();
+    }
     if (oldWidget.messageNavigation != widget.messageNavigation) {
       oldWidget.messageNavigation?.removeListener(_onMessageNavigation);
       widget.messageNavigation?.addListener(_onMessageNavigation);
@@ -163,7 +182,7 @@ class _ChatScrollNavigatorState extends State<ChatScrollNavigator> {
     }
 
     final entries = _getEntries();
-    final activeTimestamp = _resolveActiveTimestamp();
+    final activeTimestamp = _activeTimestamp;
     final geometry = entries.isEmpty
         ? null
         : ChatScrollRailGeometry(
@@ -284,7 +303,7 @@ class _ChatScrollNavigatorState extends State<ChatScrollNavigator> {
     final viewportCenter = scroll.offset + widget.viewportHeight / 2;
     ChatScrollMessageAnchor? centeredAnchor;
     double? centeredDistance;
-    for (final anchor in widget.messageAnchors.values) {
+    for (final anchor in widget.messageAnchors.value.values) {
       final distance =
           ((anchor.absoluteTopPx + anchor.heightPx / 2) - viewportCenter).abs();
       if (centeredDistance == null || distance < centeredDistance) {
@@ -293,6 +312,20 @@ class _ChatScrollNavigatorState extends State<ChatScrollNavigator> {
       }
     }
     return centeredAnchor?.timestamp ?? widget.messages.lastOrNull?.timestamp;
+  }
+
+  /// Rebuilds the index only when scrolling selects a different message.
+  void _updateActiveMessage() {
+    final timestamp = _resolveActiveTimestamp();
+    if (_activeTimestamp == timestamp) return;
+    setState(() => _activeTimestamp = timestamp);
+  }
+
+  /// Resolves boundary selection after a viewport first receives its dimensions.
+  void _scheduleActiveMessageUpdate() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _updateActiveMessage();
+    });
   }
 
   /// Returns the current cached history preview collection.
@@ -336,6 +369,8 @@ class _ChatScrollNavigatorState extends State<ChatScrollNavigator> {
   @override
   void dispose() {
     widget.messageNavigation?.removeListener(_onMessageNavigation);
+    widget.scrollController.removeListener(_updateActiveMessage);
+    widget.messageAnchors.removeListener(_updateActiveMessage);
     super.dispose();
   }
 
@@ -406,6 +441,9 @@ class _MessageTickRailState extends State<_MessageTickRail>
   late Map<int, int> _entryIndices;
   int? _touchPointer;
   int? _previewIndex;
+  // Layout may temporarily center a different row while a jump loads history.
+  // Follow the requested message while the user is adjusting this control.
+  int? _accessibleTimestamp;
   double _targetProximity = 0;
   bool _disableAnimations = false;
 
@@ -448,7 +486,8 @@ class _MessageTickRailState extends State<_MessageTickRail>
           _scrolling) {
         return;
       }
-      final index = _entryIndices[widget.activeTimestamp];
+      final index =
+          _entryIndices[_accessibleTimestamp ?? widget.activeTimestamp];
       if (index == null) return;
       final geometry = widget.geometry;
       final center = (index + 0.5) * ChatScrollRailGeometry.tickSpacing;
@@ -477,6 +516,9 @@ class _MessageTickRailState extends State<_MessageTickRail>
     _entryIndices = <int, int>{
       for (final entry in widget.entries.indexed) entry.$2.timestamp: entry.$1,
     };
+    if (!_entryIndices.containsKey(_accessibleTimestamp)) {
+      _accessibleTimestamp = null;
+    }
     _ticks = List<_RailTick>.generate(widget.entries.length, (index) {
       final entry = widget.entries[index];
       return _RailTick(
@@ -554,6 +596,7 @@ class _MessageTickRailState extends State<_MessageTickRail>
   /// The narrow edge strip owns one continuous press/move/release gesture.
   void _handlePointerDown(PointerDownEvent event) {
     if (_touchPointer != null || event.buttons != kPrimaryButton) return;
+    _releaseAccessibleSelection();
     _touchPointer = event.pointer;
     _lastPressPosition = event.localPosition;
     _scrolling = false;
@@ -619,7 +662,7 @@ class _MessageTickRailState extends State<_MessageTickRail>
     _disableAnimations = MediaQuery.disableAnimationsOf(context);
     final geometry = widget.geometry;
     final colors = Theme.of(context).colorScheme;
-    return MouseRegion(
+    final rail = MouseRegion(
       opaque: true,
       hitTestBehavior: HitTestBehavior.translucent,
       onHover: (event) => _updatePointer(event.localPosition),
@@ -638,7 +681,9 @@ class _MessageTickRailState extends State<_MessageTickRail>
                     key: const ValueKey<String>('chat-scroll-rail-paint'),
                     painter: _MessageTickPainter(
                       ticks: _ticks,
-                      activeIndex: _entryIndices[widget.activeTimestamp],
+                      activeIndex:
+                          _entryIndices[_accessibleTimestamp ??
+                              widget.activeTimestamp],
                       geometry: geometry,
                       scroll: _scroll,
                       pointer: _pointer,
@@ -709,6 +754,46 @@ class _MessageTickRailState extends State<_MessageTickRail>
         ),
       ),
     );
+    final index = _accessibleIndex;
+    final position = index + 1;
+    final hasPrevious = index > 0;
+    final hasNext = index + 1 < widget.entries.length;
+    // TalkBack increases a seek bar on swipe up. The earlier message is above.
+    return Semantics(
+      container: true,
+      excludeSemantics: true,
+      slider: widget.entries.length > 1,
+      label: context.l10n.messageLocatorTitle,
+      value: position.toString(),
+      increasedValue: hasPrevious ? (position - 1).toString() : null,
+      decreasedValue: hasNext ? (position + 1).toString() : null,
+      onIncrease: hasPrevious ? () => _adjustAccessibleSelection(-1) : null,
+      onDecrease: hasNext ? () => _adjustAccessibleSelection(1) : null,
+      onDidLoseAccessibilityFocus: _releaseAccessibleSelection,
+      child: rail,
+    );
+  }
+
+  /// Resolves the requested timestamp while history navigation is still loading.
+  int get _accessibleIndex =>
+      _entryIndices[_accessibleTimestamp ?? widget.activeTimestamp] ??
+      widget.entries.length - 1;
+
+  /// Compute each step at dispatch time, even for two actions in one frame.
+  void _adjustAccessibleSelection(int delta) {
+    final index = _accessibleIndex + delta;
+    if (index < 0 || index >= widget.entries.length) return;
+    final timestamp = widget.entries[index].timestamp;
+    setState(() => _accessibleTimestamp = timestamp);
+    _revealActiveAfterLayout();
+    widget.onTapTick(timestamp);
+  }
+
+  /// Returns the rail to the transcript position after accessibility focus leaves.
+  void _releaseAccessibleSelection() {
+    if (_accessibleTimestamp == null) return;
+    setState(() => _accessibleTimestamp = null);
+    _revealActiveAfterLayout();
   }
 }
 

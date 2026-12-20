@@ -13,6 +13,25 @@ import 'package:operit2/ui/features/chat/components/part/CustomXmlRenderer.dart'
 
 /// Verifies committed hook changes refresh XML that is already mounted in chat.
 void main() {
+  testWidgets('XML plugin resolution uses the same bridge as the owning chat', (
+    tester,
+  ) async {
+    final bridge = _XmlBridge();
+    addTearDown(bridge.dispose);
+    bridge.result = const <String, Object?>{
+      'kind': 'composeDsl',
+      'containerPackageName': 'com.operit.image_workbench',
+      'screen': 'dist/ui/chat.ui.js',
+      'state': <String, Object?>{'taskId': '1000-example'},
+      'memo': <String, Object?>{},
+    };
+    await tester.pumpWidget(_surface(bridge));
+    await tester.pumpAndSettle();
+    expect(bridge.resolvedOwners, ['com.operit.image_workbench']);
+    await tester.pumpWidget(const SizedBox());
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets(
     'existing unhandled XML refreshes after hook registration and removal',
     (tester) async {
@@ -50,6 +69,32 @@ void main() {
       expect(tester.takeException(), isNull);
     },
   );
+
+  testWidgets('only an explicit registry miss skips later XML transfers', (
+    tester,
+  ) async {
+    final bridge = _XmlBridge()..result = const {'kind': 'unregistered'};
+    addTearDown(bridge.dispose);
+    await tester.pumpWidget(_surface(bridge));
+    await tester.pumpAndSettle();
+    for (var index = 0; index < 7; index++) {
+      await tester.pumpWidget(_surface(bridge, body: 'updated $index'));
+      await tester.pumpAndSettle();
+    }
+    expect(bridge.renderCalls, 1);
+    expect(find.text('updated 6'), findsOneWidget);
+    // A registered hook may decline this input but accept the next one.
+    bridge.result = null;
+    bridge.emitRevision(1);
+    await tester.pumpAndSettle();
+    expect(bridge.renderCalls, 2);
+    bridge.result = const {'kind': 'text', 'text': 'handled later'};
+    await tester.pumpWidget(_surface(bridge, body: 'eligible'));
+    await tester.pumpAndSettle();
+    expect(bridge.renderCalls, 3);
+    expect(find.textContaining('handled later'), findsWidgets);
+    await tester.pumpWidget(const SizedBox());
+  });
 
   testWidgets('initial registry snapshot invalidates an in-flight render', (
     tester,
@@ -136,14 +181,14 @@ void main() {
 }
 
 /// Builds unchanged XML around an explicitly selected chat runtime proxy.
-Widget _surface(_XmlBridge bridge) {
+Widget _surface(_XmlBridge bridge, {String body = 'original body'}) {
   return MaterialApp(
     home: Scaffold(
       body: ChatRuntimeScope(
         chatCore: bridge.clients.chatRuntimeHolderMain,
         chatId: 'chat',
         child: CustomXmlRenderer(
-          xmlContent: '<refresh_probe>original body</refresh_probe>',
+          xmlContent: '<refresh_probe>$body</refresh_probe>',
           isStreaming: false,
           textColor: Colors.black,
           splitMarkdownContent: _splitText,
@@ -189,10 +234,17 @@ class _XmlBridge extends OperitRuntimeBridge {
   int renderCalls = 0;
   Object? result;
   Completer<Object?>? pending;
+  final resolvedOwners = <String>[];
 
   /// Encodes XML output using the production call envelope.
   @override
   Future<Uint8List> callBytes(CoreCallRequest request) async {
+    if (request.methodName == 'getToolPkgContainerRuntime') {
+      resolvedOwners.add(
+        (request.args as Map)['containerPackageName'] as String,
+      );
+      return encodeCoreLink({'Ok': null});
+    }
     if (request.methodName != 'renderToolPkgXml') {
       throw StateError('Unexpected call: ${request.methodName}');
     }

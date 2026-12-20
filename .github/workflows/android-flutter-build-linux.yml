@@ -172,6 +172,14 @@ jobs:
           path: tools/release/work/android-v8
           key: ${{ runner.os }}-${{ runner.arch }}-android-v8-${{ hashFiles('tools/build_scripts/prepare_android_v8.py', 'tools/build_scripts/v8_prebuilts.json', 'apps/flutter/native/operit-flutter-bridge/Cargo.lock') }}
 
+      - name: Cache local-llm native build (MNN + llama.cpp)
+        uses: actions/cache@v4
+        with:
+          path: target/local-llm
+          key: ${{ runner.os }}-${{ runner.arch }}-local-llm-${{ hashFiles('hosts/common/operit-host-local-inference/**', 'apps/flutter/native/operit-flutter-bridge/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-local-llm-
+
       - name: Install Emscripten SDK
         uses: mymindstorm/setup-emsdk@v14
         with:

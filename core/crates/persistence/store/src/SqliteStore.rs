@@ -1,5 +1,5 @@
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use operit_host_api::{HostError, RuntimeSqliteConnection, RuntimeSqliteTransaction};
 use thiserror::Error;
@@ -28,6 +28,27 @@ pub enum SqliteStoreError {
     Message(String),
 }
 
+type SharedConnection = Mutex<Option<Box<dyn RuntimeSqliteConnection>>>;
+
+/// Borrows the live handle without extending its lifetime or opening a second writer during backups.
+#[derive(Clone)]
+pub(crate) struct ChatMaintenance {
+    connection: Weak<SharedConnection>,
+    leases: Weak<Mutex<crate::ChatExecutionLease::ChatExecutionLeaseState>>,
+}
+
+impl ChatMaintenance {
+    /// Skip a busy database, a restore, or a running conversation until the next scheduled pass.
+    pub(crate) fn reclaim(&self) -> Result<(), HostError> {
+        let (Some(leases), Some(connection)) = (self.leases.upgrade(), self.connection.upgrade()) else { return Ok(()); };
+        let Ok(state) = leases.try_lock() else { return Ok(()); };
+        if !state.is_idle() { return Ok(()); }
+        let Ok(mut guard) = connection.try_lock() else { return Ok(()); };
+        if let Some(db) = guard.as_deref_mut() { crate::SqliteMaintenance::reclaim(db)?; }
+        Ok(())
+    }
+}
+
 #[derive(Clone)]
 /// Shared SQLite connection wrapper backed by the registered runtime host.
 pub struct SqliteStore {
@@ -35,7 +56,7 @@ pub struct SqliteStore {
     storagePath: String,
     pub(crate) storage: Option<Arc<dyn operit_host_api::RuntimeStorageHost>>,
     sqliteHost: Arc<dyn operit_host_api::RuntimeSqliteHost>,
-    connection: Arc<Mutex<Option<Box<dyn RuntimeSqliteConnection>>>>,
+    connection: Arc<SharedConnection>,
     observers: Arc<Mutex<Vec<Arc<dyn Fn(&SqliteStore) -> Result<(), SqliteStoreError> + Send + Sync>>>>,
     pub(crate) executionLeases: Arc<Mutex<crate::ChatExecutionLease::ChatExecutionLeaseState>>,
 }
@@ -60,6 +81,11 @@ impl std::ops::DerefMut for LockedConnection<'_> {
 }
 
 impl SqliteStore {
+    /// Registers the same connection used by chat writes, backup and restore.
+    pub(crate) fn chat_maintenance(&self) -> ChatMaintenance {
+        ChatMaintenance { connection: Arc::downgrade(&self.connection), leases: Arc::downgrade(&self.executionLeases) }
+    }
+
     /// Locks the currently open database connection.
     fn lockedConnection(&self) -> Result<LockedConnection<'_>, SqliteStoreError> {
         let guard = self.connection.lock().map_err(|_| SqliteStoreError::MutexPoisoned)?;
@@ -99,6 +125,17 @@ impl SqliteStore {
         if guard.is_none() {
             return Err(SqliteStoreError::Message("SQLite database is closed".into()));
         }
+        self.reopenAfter(&mut guard, copy)
+    }
+
+    /// Restores the saved file even if the rejected replacement could not be opened.
+    pub fn undoFileReplacement(&self, undo: impl FnOnce() -> Result<(), SqliteStoreError>) -> Result<(), SqliteStoreError> {
+        let mut guard = self.connection.lock().map_err(|_| SqliteStoreError::MutexPoisoned)?;
+        self.reopenAfter(&mut guard, undo)
+    }
+
+    /// Keeps all file operations and connection initialization inside the same exclusive access.
+    fn reopenAfter<T>(&self, guard: &mut Option<Box<dyn RuntimeSqliteConnection>>, copy: impl FnOnce() -> Result<T, SqliteStoreError>) -> Result<T, SqliteStoreError> {
         drop(guard.take());
         let result = copy();
         let connection = self.sqliteHost.openSqliteDatabase(&self.storagePath)?;

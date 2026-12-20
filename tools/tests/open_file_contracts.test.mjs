@@ -46,7 +46,7 @@ test('iOS uses retained UIKit presentation through the owner bridge rather than 
 test('Web reads bytes in its worker, then routes presentation through the UI module', () => {
   const bridge = source('apps/flutter/app/web/runtime/src/operit_runtime_bridge.ts');
   assert.match(bridge, /filePresentation: registerMainHostModule\([\s\S]*?openFile: openBrowserFile/);
-  assert.match(bridge, /openFile\(path: string\): void[\s\S]*?storageHasFile[\s\S]*?host\.filePresentation\.openFile\(path, storageRead\(filePrefix, path\)\)/);
+  assert.match(bridge, /openFile\(path: string\): void[\s\S]*?storageHasFile[\s\S]*?storageReadRange\(filePrefix, path, offset, length\)[\s\S]*?host\.filePresentation\.openFile\(path, new Blob\(parts\)\)/);
   assert.doesNotMatch(bridge, /openFile\(\) \{\}/);
   assert.ok(source('apps/flutter/app/hook/build.dart').includes("'browser_file_open.js'"));
 });
@@ -57,8 +57,17 @@ test('desktop openers use literal paths and OpenHarmony retains its ability owne
   assert.match(open, /ShellExecuteW/);
   assert.doesNotMatch(open, /Command::new\("cmd"\)/);
   assert.match(source('hosts/linux/src/tools/fs/mod.rs'), /Command::new\("xdg-open"\)\.arg\(path\)/);
-  assert.match(source('apps/flutter/native/operit-flutter-bridge/src/platform_runtime/ohos.rs'), /Arc::new\(ownerFileOpen\)/);
-  assert.match(source('apps/flutter/app/ohos/entry/src/main/ets/entryability/OperitRuntimeChannel.ets'), /private async ownerFileOpen[\s\S]*?ACTION_VIEW_DATA[\s\S]*?FLAG_AUTH_READ_URI_PERMISSION/);
+  assert.match(
+    source('apps/flutter/native/operit-flutter-bridge/src/platform_runtime/ohos.rs'),
+    /Arc::new\(\|path\| Box::pin\(ownerFileOpen\(path\)\)\)/,
+  );
+  const ohos = source('apps/flutter/app/ohos/entry/src/main/ets/entryability/OperitRuntimeChannel.ets');
+  assert.match(ohos, /private async ownerFileOpen[\s\S]*?ohos\.want\.action\.viewData[\s\S]*?FLAG_AUTH_READ_URI_PERMISSION/);
+  assert.match(ohos, /uniformTypeDescriptor\.getUniformDataTypeByFilenameExtension/);
+  assert.doesNotMatch(ohos, /type:\s*'\*\/\*'/);
+  assert.match(ohos, /new systemShare\.ShareController\(new systemShare\.SharedData\(record\)\)/);
+  assert.doesNotMatch(ohos, /ohos\.want\.action\.sendData|PARAMS_STREAM/);
+  assert.doesNotMatch(ohos, /wantConstant\.Action/);
 });
 
 

@@ -58,6 +58,10 @@ void main() {
   testWidgets('model refreshes coalesce and never publish an obsolete chat', (
     tester,
   ) async {
+    final language = UserPreferencesManager.appLanguage;
+    final previousLanguage = language.value;
+    language.value = AppLanguage.english;
+    addTearDown(() => language.value = previousLanguage);
     final bridge = _ModelBridge();
     final viewModel = ChatViewModel(bridge: bridge);
     final controller = TextEditingController();
@@ -78,7 +82,7 @@ void main() {
             controller: controller,
             focusNode: focus,
             isLoading: false,
-            inputState: InputProcessingState.idle(),
+            inputState: AlwaysStoppedAnimation(InputProcessingState.idle()),
             viewModel: viewModel,
             currentChatId: chatId,
             onSendMessage: () {},
@@ -91,21 +95,20 @@ void main() {
     );
     await mount('old');
     await tester.pump();
-    expect(bridge.bindings.length, 2);
-    expect(find.text('加载中...'), findsOneWidget);
+    expect(bridge.bindings.length, 1);
+    expect(find.text('Loading...'), findsOneWidget);
     for (var index = 0; index < 20; index++) {
       ToolPkgCatalogChangeBus.notifyCatalogChanged();
     }
     await tester.pump();
     expect(
       bridge.bindings.length,
-      2,
+      1,
       reason: 'An in-flight request must not fan out',
     );
     await mount('current');
     await tester.pump();
-    expect(bridge.bindings.length, 4);
-    expect(bridge.chats, ['old', 'old', 'current', 'current']);
+    expect(bridge.chats, ['old', 'current']);
     bridge.complete(1, 'current-model');
     await tester.pumpAndSettle();
     expect(find.text('Current Model'), findsWidgets);
@@ -113,13 +116,13 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('Obsolete Model'), findsNothing);
     expect(find.text('Current Model'), findsWidgets);
-    expect(bridge.bindings.length, 4);
+    expect(bridge.bindings.length, 2);
 
     ToolPkgCatalogChangeBus.notifyCatalogChanged();
     await tester.pumpAndSettle();
-    expect(bridge.bindings.length, 6);
+    expect(bridge.bindings.length, 3);
     expect(find.text('Current Model'), findsWidgets);
-    expect(find.text('加载中...'), findsNothing);
+    expect(find.text('Loading...'), findsNothing);
     bridge.complete(2, 'updated-model');
     await tester.pumpAndSettle();
     expect(find.text('Updated Model'), findsWidgets);
@@ -127,13 +130,13 @@ void main() {
 
     await mount('next');
     await tester.pumpAndSettle();
-    expect(bridge.bindings.length, 8);
-    expect(find.text('加载中...'), findsOneWidget);
+    expect(bridge.bindings.length, 4);
+    expect(find.text('Loading...'), findsOneWidget);
     expect(find.text('Updated Model'), findsNothing);
     bridge.complete(3, 'next-model');
     await tester.pumpAndSettle();
     expect(find.text('Next Model'), findsWidgets);
-    expect(find.text('加载中...'), findsNothing);
+    expect(find.text('Loading...'), findsNothing);
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox.shrink());
   });
@@ -162,19 +165,17 @@ class _ModelBridge extends OperitRuntimeBridge {
     throw StateError('Unexpected call: ${request.methodName}');
   }
 
-  /// Completes both label and selector prewarm reads for one refresh generation.
+  /// Completes the shared label and selector read for one refresh generation.
   void complete(int generation, String model) {
-    for (final binding in bindings.skip(generation * 2).take(2)) {
-      binding.complete(
-        encodeCoreLink({
-          'Ok': {
-            'providerId': 'provider',
-            'modelId': model,
-            'followsChat': false,
-          },
-        }),
-      );
-    }
+    bindings[generation].complete(
+      encodeCoreLink({
+        'Ok': {
+          'providerId': 'provider',
+          'modelId': model,
+          'followsChat': false,
+        },
+      }),
+    );
   }
 
   /// Keeps unrelated preference streams idle during this scheduling test.
