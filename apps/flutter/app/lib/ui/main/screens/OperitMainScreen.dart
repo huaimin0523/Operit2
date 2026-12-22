@@ -92,9 +92,7 @@ class _OperitMainScreenState extends State<OperitMainScreen> {
   StreamSubscription<List<String>>? _drawerActiveStreamingChatIdsSubscription;
   late final _drawerSpace = DeviceSpaceState.of(_clients);
   late final _drawerActivity = DrawerChatActivity(
-    (id) => _clients.chatRuntimeHolderMain.nodeActiveStreamingChatIdsFlow(
-      targetNodeId: id,
-    ),
+    (_) => const Stream<List<String>>.empty(),
     _publishDrawerActivity,
   );
   late final ValueNotifier<bool> _drawerOpenState;
