@@ -163,30 +163,67 @@ object DocumentBridgeSmoke {
                 }
                 println("ANDROID_PROOT_PEER_MOUNT_PASSED")
 
-                Os.setenv("OPERIT_ANDROID_WORKSPACE_ROOT", temporary.path, true)
-                val project = File(temporary, "private project").apply { check(mkdir()) }
-                File(project, "input").writeText("workspace-data")
-                val link = File(project, "outside")
-                Os.symlink(temporary.path, link.path)
+                val workspace = File(temporary, "workspaces").apply { check(mkdir()) }
+                val runtime = File(temporary, "runtime")
+                val outputs = File(runtime, "data/chat_outputs").apply { check(mkdirs()) }
+                Os.setenv("OPERIT_ANDROID_WORKSPACE_ROOT", workspace.path, true)
+                Os.setenv("OPERIT_ANDROID_RUNTIME_ROOT", runtime.path, true)
+                val chat = File(outputs, "session")
+                val child = File(workspace, "private project")
+                for (project in listOf(workspace, child, chat, File(chat, "nested folder"))) {
+                    if (project != workspace) check(project.mkdir())
+                    File(project, ".operit").mkdir()
+                    File(project, ".operit/sync.json").writeText("workspace-data")
+                    val link = File(project, "outside")
+                    Os.symlink(temporary.path, link.path)
+                    try {
+                        val root = if (project.startsWith(workspace)) workspace else chat
+                        check(WorkspaceTerminalBinder(filesystem, project).mountPath == root.path)
+                        // The app resolves the alias, but the shell has no native route to it.
+                        val alias = File(temporary, "guest workspace")
+                        val directory = alias.resolve(project.relativeTo(root)).normalize()
+                        Os.symlink(root.path, alias.path)
+                        val owner = try { WorkspaceTerminalBinder(filesystem, directory) }
+                            finally { check(alias.delete()) }
+                        val guest = alias.path
+                        val cwd = directory.path
+                        check(!directory.exists())
+                        val config = JSONObject().put("mountPath", owner.mountPath).put("endpoint", "operit-workspace-${UUID.randomUUID()}")
+                        WorkspaceTerminalBinder.listen(owner, config).use { bridge ->
+                            check(call(bridge.endpoint, 1, "$cwd/outside").status == -OsConstants.EACCES)
+                            check(call(bridge.endpoint, 5, guest, 1).status == -OsConstants.EACCES)
+                            val parentCheck = if (project == root) "" else
+                                "ls .. >/dev/null && cd .. && test \"\$PWD\" = '$guest' && " +
+                                "mkdir sibling && cat .operit/sync.json > sibling/copy && cd '$cwd' && " +
+                                "test \"\$(cat ../sibling/copy)\" = workspace-data && "
+                            val probe = "test \"\$(pwd)\" = '$cwd' && " + parentCheck +
+                                "cat .operit/sync.json > tmp && mv tmp result && ls / >/dev/null && ls /sdcard >/dev/null && id -u"
+                            fun launch(path: String, script: String) = ProcessBuilder(arguments[0], "--operit-document-fs=${bridge.endpoint}",
+                                "-r", "/", "-w", "/", "/system/bin/sh", "-c",
+                                "cd \"\$1\" || exit 1; shift; exec \"\$@\"", "operit-workspace", path,
+                                "/system/bin/sh", "-c", script)
+                                .redirectErrorStream(true).apply {
+                                    environment()["PROOT_LOADER"] = arguments[1]
+                                    environment()["PROOT_TMP_DIR"] = temporary.path
+                                }.start()
+                            val missing = launch("$cwd/missing", "echo should-not-run")
+                            val error = missing.inputStream.bufferedReader().readText()
+                            check(missing.waitFor() == 1 && !error.contains("should-not-run")) { error }
+                            val shell = launch(cwd, probe)
+                            val output = shell.inputStream.bufferedReader().readText()
+                            check(shell.waitFor() == 0 && output.trim() == "2000") { output }
+                            check(File(project, "result").readText() == "workspace-data")
+                        }
+                    } finally { check(link.delete()) }
+                }
+                val sibling = File(runtime, "data/chat_outputs_other").apply { check(mkdir()) }
+                val escape = File(chat, "escape")
+                Os.symlink(sibling.path, escape.path)
                 try {
-                    val owner = WorkspaceTerminalBinder(filesystem, project)
-                    val config = JSONObject().put("path", project.path).put("endpoint", "operit-workspace-${UUID.randomUUID()}")
-                    WorkspaceTerminalBinder.listen(owner, config).use { bridge ->
-                        check(call(bridge.endpoint, 1, "${project.path}/outside").status == -OsConstants.EACCES)
-                        check(call(bridge.endpoint, 5, project.path, 1).status == -OsConstants.EACCES)
-                        val shell = ProcessBuilder(arguments[0], "--operit-document-fs=${bridge.endpoint}",
-                            "-r", "/", "-w", project.path, "/system/bin/sh", "-c",
-                            "test \"\$PWD\" = '${project.path}' && cd '${project.path}' && " +
-                            "cat input > tmp && mv tmp result && id -u")
-                            .redirectErrorStream(true).apply {
-                                environment()["PROOT_LOADER"] = arguments[1]
-                                environment()["PROOT_TMP_DIR"] = temporary.path
-                            }.start()
-                        val output = shell.inputStream.bufferedReader().readText()
-                        check(shell.waitFor() == 0 && output.trim() == "2000") { output }
-                        check(File(project, "result").readText() == "workspace-data")
+                    for (denied in listOf(runtime, outputs, sibling, escape, File(chat, ".operit/sync.json"))) {
+                        check(runCatching { WorkspaceTerminalBinder(filesystem, denied) }.exceptionOrNull() is IllegalArgumentException)
                     }
-                } finally { check(link.delete()) }
+                } finally { check(escape.delete()) }
                 println("ANDROID_PROOT_WORKSPACE_PASSED")
             }
             check(call(endpoint, 1, mount).status == 0)

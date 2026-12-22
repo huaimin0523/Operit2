@@ -65,16 +65,17 @@ test('Root and Shizuku use the existing Host shell identity boundary before the 
   assert.match(client, /rootExecutionSettings\(context\)/);
   assert.match(client, /chown 2000:2000/);
   const main = source(payload + 'src/main/java/app/operit/uiserver/UiServerMain.java');
-  assert.ok(main.indexOf('restartAsShell(new String[]') < main.indexOf('Looper.prepare();'));
+  assert.match(client, /target == AndroidPrivilegedCommandTarget\.Shizuku\) executable/);
+  assert.match(client, /liboperit_shizuku\.so.*--exec-shell \$executable/);
+  assert.match(client, /\$launcher \/ app\.operit\.uiserver\.UiServerMain/);
+  assert.doesNotMatch(main, /restartAsShell|System\.load\(/);
+  assert.match(main, /args\.length != 3/);
   assert.match(main, /Process\.myUid\(\) != 2000 \|\| Os\.getgid\(\) != 2000/);
-  const jni = source('apps/flutter/native/operit-flutter-bridge/src/AndroidJni.rs');
-  assert.match(jni, /Java_app_operit_uiserver_UiServerMain_restartAsShell/);
-  assert.match(jni, /operit_host_android_native::androidExecShellProcess\(&decoded\)/);
-  const terminal = source('hosts/android/src/terminal.rs');
-  const entry = terminal.slice(terminal.indexOf('pub fn androidExecShellProcess('), terminal.indexOf('fn forkPtyExecve('));
-  assert.match(entry, /dropRootToShellIdentity\(\)/);
-  assert.ok(entry.indexOf('dropRootToShellIdentity();') < entry.indexOf('libc::execv('));
-  assert.match(source('hosts/android/src/lib.rs'), /pub use terminal::\{androidExecShellProcess, androidPrivilegedPtyOperation\}/);
+  const starter = source('tools/apps/builtin/android-shizuku/src/main/cpp/starter.cpp');
+  assert.match(starter, /"--exec-shell"\)\) \{[\s\S]*?return 126;\s*\}\s*enter_shell\(\);\s*execv\(argv\[2\], argv \+ 2\);\s*fail\("exec shell process"\)/);
+  assert.match(starter, /setuid\(2000\)[\s\S]*write\(fd, context, sizeof\(context\)\) != sizeof\(context\)\) fail\(/);
+  assert.match(starter, /read\(fd, actual,[\s\S]*strcmp\(actual, context\)[^}]*_exit\(126\)/);
+  assert.doesNotMatch(source('apps/flutter/native/operit-flutter-bridge/src/AndroidJni.rs'), /UiServerMain_restartAsShell/);
 });
 
 test('the tmp process owns direct Surfaces and preserves full native event streams', () => {
@@ -117,6 +118,31 @@ test('sessions wake without blanking the panel or forcing sleep and preserve sec
   assert.match(main, /displayPower\.release\("manual"\)/);
   assert.match(main, /displayPower\.release\("video"\)/);
   assert.match(main, /displayPower\.close\(/);
+});
+
+test('ordinary UI requests release distinct power leases without an explicit automation completion', () => {
+  const main = source(payload + 'src/main/java/app/operit/uiserver/UiServerMain.java');
+  const prepare = main.slice(main.indexOf('private void prepareAutomation('), main.indexOf('private void respondAutomation('));
+  assert.match(prepare, /default: lease = "request:" \+ java\.util\.UUID\.randomUUID\(\); break;/);
+  assert.match(prepare, /case "begin_surface_control": case "interact_surface": lease = "manual"/);
+  assert.match(prepare, /case "prepare_surface_video": case "check_surface_video": lease = "video"/);
+  const response = main.slice(main.indexOf('private void automationResponse('), main.indexOf('private void videoSurface('));
+  assert.match(response, /finally \{\s*boolean failed = !succeeded;\s*main\.post\(\(\) -> \{\s*if \(lease != null && lease\.startsWith\("request:"\)\) displayPower\.release\(lease\);/);
+  for (const path of [
+    payload + 'src/main/java/app/operit/uiserver/UiServerMain.java',
+    payload + 'src/main/java/app/operit/uiserver/ShellUiAutomation.java',
+    android + 'AndroidUiServer.kt',
+    android + 'AndroidUiAutomation.kt',
+  ]) {
+    assert.doesNotMatch(source(path), /end_ui_operation|finishAutomation|lease = "automation"|displayPower\.release\("automation"\)/);
+  }
+});
+
+test('idle display sessions do not undo a user screen-off transition', () => {
+  const power = source(payload + 'src/main/java/app/operit/uiserver/ShellDisplayPower.java');
+  const changed = power.slice(power.indexOf('@Override public void onDisplayChanged('), power.indexOf('@Override public void onDisplayAdded('));
+  assert.match(changed, /id == Display\.DEFAULT_DISPLAY && failure == null && !ready\.isEmpty\(\)\) advance\(\)/);
+  assert.doesNotMatch(changed, /leases\.isEmpty/);
 });
 
 test('nonce, caller identity and Binder death bind all windows to one live owner', () => {

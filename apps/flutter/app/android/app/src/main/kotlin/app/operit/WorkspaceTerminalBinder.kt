@@ -19,13 +19,34 @@ internal class WorkspaceTerminalBinder(
 ) : Binder() {
     constructor(context: Context, path: String) : this(AndroidDocumentFileSystem(context), File(path))
 
-    private val root = directory.canonicalFile
+    // The shell starts in cwd, but relative and absolute paths share the same mount.
+    private val root: File
+    val mountPath: String
 
     init {
-        val base = File(checkNotNull(Os.getenv("OPERIT_ANDROID_WORKSPACE_ROOT"))).canonicalFile
-        require(root.isDirectory && root.path.startsWith(base.path + "/")) {
-            "Terminal mount requires a directory inside the configured workspace root"
+        val cwd = directory.canonicalFile
+        require(cwd.isDirectory) { "Terminal working directory does not exist" }
+        val workspace = File(checkNotNull(Os.getenv("OPERIT_ANDROID_WORKSPACE_ROOT"))).canonicalFile
+        val runtime = File(checkNotNull(Os.getenv("OPERIT_ANDROID_RUNTIME_ROOT"))).canonicalFile
+        val outputs = File(runtime, "data/chat_outputs")
+        root = when {
+            cwd.startsWith(workspace) -> workspace
+            cwd != outputs && cwd.startsWith(outputs) ->
+                File(outputs, cwd.relativeTo(outputs).path.substringBefore(File.separatorChar))
+            else -> throw IllegalArgumentException("Terminal directory is outside the workspace and conversation outputs")
         }
+        // PRoot compares guest path components before Android can resolve aliases.
+        // Preserve the spelling passed to the shell, but grant only the verified real root.
+        val guest = directory.absoluteFile.normalize()
+        val relative = cwd.relativeTo(root)
+        var guestRoot = guest
+        for (part in relative.path.split(File.separatorChar)) {
+            if (part.isNotEmpty()) guestRoot = requireNotNull(guestRoot.parentFile)
+        }
+        require(guestRoot.canonicalFile == root && guestRoot.resolve(relative).normalize() == guest) {
+            "Terminal working directory does not match its mount"
+        }
+        mountPath = guestRoot.path
     }
 
     /** Revalidate the relative path in the owning process before each filesystem operation. */
@@ -98,6 +119,6 @@ internal class WorkspaceTerminalBinder(
                     reply.recycle()
                     data.recycle()
                 }
-            }, workspace = mount.getString("path"), endpointName = mount.getString("endpoint"))
+            }, workspace = mount.getString("mountPath"), endpointName = mount.getString("endpoint"))
     }
 }
