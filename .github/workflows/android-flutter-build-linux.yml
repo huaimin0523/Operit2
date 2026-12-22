@@ -166,11 +166,24 @@ jobs:
           shared-key: android-arm64-linux-${{ inputs.thin_lto != false && 'thin' || 'fat' }}
           cache-on-failure: true
 
+      - name: Clear stale v8 build-script cache if librusty_v8.a is missing
+        shell: bash
+        run: |
+          V8_TARGET_DIR="apps/flutter/native/operit-flutter-bridge/target/aarch64-linux-android/release"
+          if [ -d "$V8_TARGET_DIR" ]; then
+            if ! find "$V8_TARGET_DIR" -maxdepth 4 -name 'librusty_v8.a' 2>/dev/null | grep -q .; then
+              echo "Clearing cached v8 build-script fingerprints so v8 build.rs re-stages librusty_v8.a"
+              rm -rf "$V8_TARGET_DIR/build/v8-"* "$V8_TARGET_DIR/.fingerprint/v8-"*
+            fi
+          fi
+
       - name: Cache source-built Android V8
         uses: actions/cache@v4
         with:
           path: tools/release/work/android-v8
           key: ${{ runner.os }}-${{ runner.arch }}-android-v8-${{ hashFiles('tools/build_scripts/prepare_android_v8.py', 'tools/build_scripts/v8_prebuilts.json', 'apps/flutter/native/operit-flutter-bridge/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-android-v8-
 
       - name: Cache local-llm native build (MNN + llama.cpp)
         uses: actions/cache@v4
