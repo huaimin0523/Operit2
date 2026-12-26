@@ -101,7 +101,7 @@ pub(super) fn start(
                     let result = tokio::select! {
                         _ = frames.closed() => return,
                         result = forward(&path.relay, &frames, signals) => result,
-                        result = path.retry(&host, urls, caller, &mut replies) => result,
+                        result = path.retry(&host, urls, !caller, &mut replies) => result,
                     };
                     path.relay.close().await;
                     if let Err(error) = result {
@@ -191,11 +191,18 @@ impl Path {
             .hostRuntimeTaskSchedulerHost
             .as_ref()
             .ok_or("Missing scheduler")?;
-        let mut delay = 5000;
-        // Run each strategy in both roles. Keep dual-stack attempts for IPv6-only networks.
-        let initial_role = offerer;
-        let mut mode = Gathering::SharedPort;
+        use Gathering::{Background, SharedPort};
+        // The first round reverses the initial dual-stack check. Then let each endpoint
+        // try its gateway mapping against all interfaces on the other side, and finally both.
+        let modes = if offerer {
+            [Background, Background, SharedPort, SharedPort]
+        } else {
+            [Background, SharedPort, Background, SharedPort]
+        };
+        let mut delay = 0;
+        let mut round = 0;
         loop {
+            let mode = modes[round];
             let (local, answer) = if offerer {
                 scheduler
                     .waitForHostRuntimeDelay(delay)
@@ -248,14 +255,8 @@ impl Path {
                 channel.close().await;
             }
             offerer = !offerer;
-            if offerer == initial_role {
-                mode = if mode == Gathering::SharedPort {
-                    Gathering::Background
-                } else {
-                    Gathering::SharedPort
-                };
-            }
-            delay = (delay * 3).min(180000);
+            round = (round + 1) % modes.len();
+            delay = (delay * 3).clamp(5000, 180000);
         }
     }
 

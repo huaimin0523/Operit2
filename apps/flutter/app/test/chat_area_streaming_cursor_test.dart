@@ -28,8 +28,8 @@ import 'package:operit2/ui/features/chat/components/ChatScrollNavigator.dart';
 import 'package:operit2/ui/features/chat/components/MessageContextMenu.dart';
 import 'package:operit2/ui/features/chat/components/part/StructuredMessagePartRenderer.dart';
 import 'package:operit2/ui/features/chat/components/part/ThinkToolsXmlNodeGrouper.dart';
-import 'package:operit2/ui/features/chat/components/style/input/common/InputProcessingStatusLane.dart';
 import 'package:operit2/ui/features/chat/components/style/cursor/CursorStyleChatMessage.dart';
+import 'package:operit2/ui/features/chat/components/style/common/ChatTimelineMarker.dart';
 import 'package:operit2/ui/features/chat/components/style/bubble/BubbleAiMessageComposable.dart';
 import 'package:operit2/ui/features/chat/viewmodel/ChatViewModel.dart';
 import 'package:operit2/ui/theme/OperitTheme.dart';
@@ -87,11 +87,23 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
+      final markerWidth = tester
+          .getSize(find.byType(SwitchMessageMarker))
+          .width;
+      expect(markerWidth, greaterThan(420));
+      expect(
+        tester.getSize(find.byKey(const ValueKey('switch-toggle'))).width,
+        markerWidth,
+      );
       final label = find.text('Windows');
       final l10n = AppLocalizations.of(tester.element(label))!;
       await tester.tap(label);
       await tester.pumpAndSettle();
       expect(find.text(bridge.instruction), findsOneWidget);
+      expect(
+        tester.getSize(find.byKey(const ValueKey('switch-content'))).width,
+        markerWidth - 20,
+      );
       expect(find.textContaining('private snapshot'), findsNothing);
       await tester.tap(find.text(l10n.chatDeviceSwitchPrompts));
       await tester.pumpAndSettle();
@@ -2626,7 +2638,7 @@ void main() {
     });
   }
 
-  testWidgets('reserves transcript padding for the floating status lane', (
+  testWidgets('keeps standard transcript padding above the composer', (
     tester,
   ) async {
     final scrollController = ScrollController();
@@ -2655,7 +2667,6 @@ void main() {
         isLoading: false,
         scrollController: scrollController,
         autoScrollToBottom: autoScrollToBottom,
-        bottomContentInset: inputProcessingStatusLaneHeight,
       ),
     );
     await tester.pump();
@@ -2665,12 +2676,7 @@ void main() {
     );
     expect(
       (listView.slivers.last as SliverPadding).padding,
-      const EdgeInsets.fromLTRB(
-        16,
-        16,
-        16,
-        16 + inputProcessingStatusLaneHeight,
-      ),
+      const EdgeInsets.all(16),
     );
   });
 

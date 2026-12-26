@@ -32,6 +32,14 @@ struct NativeRuntimeStorageWriteSession {
     file: Option<fs::File>,
 }
 
+/// Apply the portable microsecond timestamp to an already open file.
+fn setFileModifiedAt(file: &fs::File, modified: i64) -> HostResult<()> {
+    let micros = u64::try_from(modified).map_err(|e| HostError::new(e.to_string()))?;
+    let time = std::time::UNIX_EPOCH + std::time::Duration::from_micros(micros);
+    file.set_times(fs::FileTimes::new().set_modified(time))?;
+    Ok(())
+}
+
 impl NativeRuntimeStorageWriteSession {
     /// Closes and atomically renames one staged runtime storage file.
     fn commitInternal(&mut self, sync: bool, syncDirectory: bool) -> HostResult<()> {
@@ -608,7 +616,7 @@ impl NativeRuntimeStorageHost {
         &self,
         path: &str,
         privateCatalog: bool,
-    ) -> HostResult<Box<dyn RuntimeStorageWriteSession>> {
+    ) -> HostResult<Box<NativeRuntimeStorageWriteSession>> {
         let targetPath = self.resolveFile(path)?;
         let parent = targetPath
             .parent()
@@ -648,11 +656,41 @@ impl NativeRuntimeStorageHost {
 impl RuntimeStorageWriteHost for NativeRuntimeStorageHost {
     /// Opens one private streaming write session for a validated storage path.
     fn createWriteSession(&self, path: &str) -> HostResult<Box<dyn RuntimeStorageWriteSession>> {
-        self.createWriteSessionInternal(path, false)
+        Ok(self.createWriteSessionInternal(path, false)?)
     }
 }
 
 impl RuntimeStorageHost for NativeRuntimeStorageHost {
+    /// Overlaps independent file flushes with bounded concurrency and no detached writers.
+    fn runFileBatch(&self, files: &mut [Box<dyn FnMut() + Send + '_>]) -> HostResult<()> {
+        if files.is_empty() { return Ok(()); }
+        let width = files.len().div_ceil(8);
+        std::thread::scope(|scope| {
+            let mut groups = files.chunks_mut(width);
+            let local = groups.next().expect("nonempty file batch");
+            for group in groups {
+                std::thread::Builder::new().spawn_scoped(scope, move || {
+                    for file in group { file(); }
+                })?;
+            }
+            for file in local { file(); }
+            Ok(())
+        })
+    }
+
+    /// Native identities share the application secret store across sibling runtimes.
+    fn sharesSnapshotSecrets(&self) -> HostResult<bool> {
+        let Some(parent) = self.runtimeRoot.parent() else { return Ok(false) };
+        if parent.file_name() != Some(std::ffi::OsStr::new("identities")) { return Ok(false); }
+        for entry in fs::read_dir(parent)? {
+            let entry = entry?;
+            if entry.path() != self.runtimeRoot && entry.file_name().to_str().is_some_and(|name| name.starts_with("identity-")) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Keeps native execution payloads and launch paths out of portable application data.
     fn isSnapshotExcludedPath(&self, path: &str) -> bool {
         Path::new(path).starts_with(operit_host_contract::RuntimeStorageLayout::LOCAL_WORKSPACES_DIR_PATH)
@@ -706,18 +744,23 @@ impl RuntimeStorageHost for NativeRuntimeStorageHost {
     /// Reads native file metadata without opening or hashing file contents.
     fn modifiedAt(&self, path: &str) -> HostResult<i64> {
         let resolved = self.resolveFile(path)?;
-        let time = fs::metadata(&resolved).and_then(|metadata| metadata.modified())
-            .map_err(|error| storageIoError("Read storage metadata", &resolved, error))?;
-        let elapsed = time.duration_since(std::time::UNIX_EPOCH).map_err(|e| HostError::new(e.to_string()))?;
-        i64::try_from(elapsed.as_micros()).map_err(|e| HostError::new(e.to_string()))
+        modificationMicros(&resolved, fs::metadata(&resolved))
     }
 
     /// Preserves the source modification time on every native platform.
     fn setModifiedAt(&self, path: &str, modifiedAt: i64) -> HostResult<()> {
-        let micros = u64::try_from(modifiedAt).map_err(|e| HostError::new(e.to_string()))?;
         let file = fs::OpenOptions::new().write(true).open(self.resolveFile(path)?)?;
-        file.set_times(fs::FileTimes::new().set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_micros(micros)))?;
-        Ok(())
+        setFileModifiedAt(&file, modifiedAt)
+    }
+
+    /// Stamp and sync the staging handle once before publishing the file.
+    fn writeSyncedFile(&self, path: &str, content: &[u8], modified: Option<i64>) -> HostResult<()> {
+        let mut session = self.createWriteSessionInternal(path, false)?;
+        session.writeChunk(content)?;
+        if let Some(time) = modified {
+            setFileModifiedAt(session.file.as_ref().expect("open staging file"), time)?;
+        }
+        session.commit()
     }
 
     /// Flushes and atomically replaces an identity-private catalog.
@@ -725,6 +768,13 @@ impl RuntimeStorageHost for NativeRuntimeStorageHost {
         let mut session = self.createWriteSessionInternal(path, true)?;
         session.writeChunk(content)?;
         session.commit()
+    }
+
+    /// Moves a private runtime file into place without copying its contents.
+    fn publishFile(&self, source: &str, target: &str) -> HostResult<()> {
+        let target = self.resolveFile(target)?;
+        if let Some(parent) = target.parent() { fs::create_dir_all(storageFsPath(parent)?)?; }
+        publishStagedFile(&self.resolveFile(source)?, &target, false)
     }
 
     /// Appends bytes to a native runtime storage file.
@@ -788,6 +838,31 @@ impl RuntimeStorageHost for NativeRuntimeStorageHost {
 
     /// Lists children in the requested namespace, including overlapping physical roots.
     fn list(&self, prefix: &str) -> HostResult<Vec<RuntimeStorageEntry>> {
+        self.listEntries(prefix, |entry, _| entry)
+    }
+
+    /// Reuse the timestamp already returned by directory enumeration on Windows.
+    fn listForScan(&self, prefix: &str) -> HostResult<Vec<(RuntimeStorageEntry, HostResult<i64>)>> {
+        self.listEntries(prefix, |entry, metadata| {
+            let stamp = if entry.isDirectory { Ok(0) } else { modificationMicros(Path::new(&entry.path), Ok(metadata)) };
+            (entry, stamp)
+        })
+    }
+}
+
+/// Keep enumeration and post-read verification at identical precision.
+#[allow(non_snake_case)]
+fn modificationMicros(path: &Path, metadata: std::io::Result<fs::Metadata>) -> HostResult<i64> {
+    let time = metadata.and_then(|metadata| metadata.modified())
+        .map_err(|error| storageIoError("Read storage metadata", path, error))?;
+    let elapsed = time.duration_since(std::time::UNIX_EPOCH).map_err(|e| HostError::new(e.to_string()))?;
+    i64::try_from(elapsed.as_micros()).map_err(|e| HostError::new(e.to_string()))
+}
+
+#[allow(non_snake_case)]
+impl NativeRuntimeStorageHost {
+    /// Map each safe entry before dropping its enumeration metadata.
+    fn listEntries<T>(&self, prefix: &str, map: impl Fn(RuntimeStorageEntry, fs::Metadata) -> T) -> HostResult<Vec<T>> {
         let storagePrefix = normalizeStoragePath(prefix)?.join("/");
         let directory = self.resolve(prefix)?;
         let mut entries = Vec::new();
@@ -835,11 +910,11 @@ impl RuntimeStorageHost for NativeRuntimeStorageHost {
             if isStorageLink(&metadata) || (managedWorkspace && !metadata.is_dir() && !metadata.is_file()) {
                 continue;
             }
-            entries.push(RuntimeStorageEntry {
+            entries.push(map(RuntimeStorageEntry {
                 path: prefixedPath(&storagePrefix, Path::new(&name)),
                 isDirectory: metadata.is_dir(),
                 size: metadata.len() as i64,
-            });
+            }, metadata));
         }
         Ok(entries)
     }
@@ -1097,6 +1172,14 @@ fn prefixedPath(prefix: &str, relative: &Path) -> String {
     }
 }
 
+/// Reads an offline identity's chat count without creating or migrating its database.
+pub fn read_only_chat_count(path: &Path) -> HostResult<i64> {
+    let connection = rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|error| HostError::new(error.to_string()))?;
+    connection.query_row("SELECT count(*) FROM chats", [], |row| row.get(0))
+        .map_err(|error| HostError::new(error.to_string()))
+}
+
 /// Opens a SQLite database under the native runtime storage root.
 impl RuntimeSqliteHost for NativeRuntimeStorageHost {
     fn runtimeStorage(&self) -> Option<std::sync::Arc<dyn RuntimeStorageHost>> { Some(std::sync::Arc::new(self.clone())) }
@@ -1193,6 +1276,14 @@ struct RusqliteRuntimeTransaction<'a> {
 
 impl RuntimeSqliteTransaction for RusqliteRuntimeTransaction<'_> {
     sqlite_access!(transaction);
+
+    /// Keep SQLite's incremental cursor and overflow page cache alive for the entire scan.
+    fn openColumnReader<'a>(&'a mut self, table: &'a str, column: &'a str, row: i64)
+        -> HostResult<Box<dyn std::io::Read + 'a>> {
+        let blob = self.transaction.blob_open(rusqlite::DatabaseName::Main, table, column, row, true)
+            .map_err(|e| HostError::new(e.to_string()))?;
+        Ok(Box::new(blob))
+    }
 
     fn commit(self: Box<Self>) -> HostResult<()> {
         self.transaction

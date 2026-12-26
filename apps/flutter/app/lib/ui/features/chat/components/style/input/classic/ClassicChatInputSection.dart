@@ -27,7 +27,7 @@ import '../common/ChatInputEnterShortcuts.dart';
 import '../common/ChatMentionSuggestionPopup.dart';
 import '../common/ChatPendingMessageQueuePanel.dart';
 import '../common/ChatPastedImageHandler.dart';
-import '../common/InputProcessingStatusLane.dart';
+import '../common/InputProcessingStatus.dart';
 import '../../../../../../common/components/ValueListenableSelector.dart';
 import '../common/PendingQueueMessageItem.dart';
 
@@ -259,7 +259,6 @@ class _ClassicChatInputSectionState extends State<ClassicChatInputSection>
               currentChatId: chatId,
               onDismiss: _dismissInputMenuPopup,
               isChatContextCurrent: isChatContextCurrent,
-              showNativeStatistics: false,
               leadingChildren: <Widget>[
                 AgentModelMenuSection(
                   viewModel: viewModel,
