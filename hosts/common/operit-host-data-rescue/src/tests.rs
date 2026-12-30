@@ -1361,3 +1361,113 @@ fn identity_snapshot_resumes_for_the_journal_identity() {
     assert_eq!(fs::read(target.0.join("runtime/identities/identity-target/identity.json")).unwrap(), b"destination descriptor");
     assert!(!target.0.join("data-rescue/commit.json").exists());
 }
+
+/// Checks the selected identity, tail limit and independent missing client log.
+#[test]
+fn diagnostic_logs_are_bounded_and_identity_scoped() {
+    let fixture = Fixture::new();
+    write_identity_registry(&fixture, &["identity-a", "identity-b"]);
+    fixture.write("runtime/identities/identity-a/logs/client.log", b"other identity");
+    fixture.write("runtime/identities/identity-b/logs/operit.log", format!("old{}new", "x".repeat(1024 * 1024)).as_bytes());
+    let mut session = NativeRescueSession::open(fixture.0.join("runtime"), None).unwrap();
+    session.execute(json!({"operation":"configureAutomatic","scope":"identity"})).unwrap();
+    let result = session.execute(json!({"operation":"diagnosticLogs","identityId":"identity-b"})).unwrap();
+    let core = result["core"].as_str().unwrap();
+    assert!(core.ends_with("new") && !core.contains("old"));
+    assert_eq!(core.lines().last().unwrap().len(), 1024 * 1024);
+    assert!(result["client"].is_null() && result["clientError"].is_string());
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+mod desktop_registry {
+    use super::*;
+    use bootstrap::{desktop::{self, CliProfile}, Identity};
+
+    /// Constructs one complete CLI profile in an isolated fixture.
+    fn profile(fixture: &Fixture, suffix: &str) -> CliProfile {
+        let id = format!("identity-{suffix}");
+        CliProfile {
+            runtime_root: fixture.0.join("runtime"),
+            workspace_root: fixture.0.join("workspaces"),
+            active_identity_id: id.clone(),
+            identities: vec![Identity {id, name: suffix.into(), created_at: 1}],
+        }
+    }
+
+    /// A first CLI launch must immediately produce a valid Flutter selection.
+    #[test]
+    fn cli_first_launch_is_readable_by_flutter() {
+        let fixture = Fixture::new();
+        let runtime = fixture.0.join("runtime");
+        let dir = fixture.0.join("cli");
+        let cli = desktop::update_cli(&runtime, &dir, || profile(&fixture, "first"), |_| Ok(())).unwrap();
+        bootstrap::check_startup(&runtime).unwrap();
+        let gui: Value = serde_json::from_str(&bootstrap::read(&runtime).unwrap().unwrap()).unwrap();
+        assert_eq!(gui["activeIdentityId"], cli.active_identity_id);
+        assert_eq!(gui["identities"][0]["id"], cli.active_identity_id);
+        assert_eq!(desktop::rescue_roots(&runtime, &dir).unwrap().runtime_root, runtime);
+    }
+
+    /// Merges legacy metadata once, retains both selections and rejects stale GUI writes.
+    #[test]
+    fn migration_and_edits_preserve_frontend_ownership() {
+        let fixture = Fixture::new();
+        let dir = fixture.0.join("cli");
+        let runtime = fixture.0.join("runtime");
+        let mut gui = json!(profile(&fixture, "gui"));
+        gui["confirmed"] = json!(true);
+        gui["updatedAt"] = json!(10);
+        gui["startupThemeMode"] = json!("dark");
+        bootstrap::write(&runtime, &gui.to_string()).unwrap();
+        fixture.write("cli/storage.json", &serde_json::to_vec(&profile(&fixture, "cli")).unwrap());
+        let edit = |op: fn(&mut CliProfile) -> Result<(), String>| {
+            desktop::update_cli(&runtime, &dir, || panic!("existing installation"), op).unwrap()
+        };
+        let cli = edit(|_| Ok(()));
+        assert_eq!(cli.identities.len(), 2);
+        assert_eq!(cli.active_identity_id, "identity-cli");
+        assert_eq!(serde_json::from_slice::<Value>(&fs::read(dir.join("storage.json")).unwrap()).unwrap(),
+            json!({"activeIdentityId":"identity-cli"}));
+        gui["expectedUpdatedAt"] = json!(10);
+        assert!(bootstrap::write(&runtime, &gui.to_string()).is_err());
+        edit(|cli| {
+            cli.identities[1].name = "renamed".into();
+            cli.identities.push(Identity {id: "identity-new".into(), name: "new".into(), created_at: 2});
+            Ok(())
+        });
+        edit(|cli| { cli.active_identity_id = "identity-new".into(); Ok(()) });
+        let mut saved: Value = serde_json::from_str(&bootstrap::read(&runtime).unwrap().unwrap()).unwrap();
+        assert_eq!(saved["activeIdentityId"], "identity-gui");
+        assert_eq!(saved["startupThemeMode"], "dark");
+        assert_eq!(saved["identities"][1]["name"], "renamed");
+        assert_eq!(saved["identities"][2]["id"], "identity-new");
+        saved["expectedUpdatedAt"] = saved["updatedAt"].clone();
+        saved["identities"].as_array_mut().unwrap().remove(1);
+        bootstrap::write(&runtime, &saved.to_string()).unwrap();
+        let cli = edit(|_| Ok(()));
+        assert_eq!(cli.active_identity_id, "identity-new");
+        assert_eq!(cli.identities.len(), 2);
+        assert!(runtime.join("identities/identity-cli/identity.json").exists());
+    }
+
+    /// Invalid roots must leave the full legacy record intact, including custom paths.
+    #[test]
+    fn migration_preserves_custom_roots_and_rejects_conflicts() {
+        let fixture = Fixture::new();
+        let runtime = fixture.0.join("runtime");
+        let dir = fixture.0.join("cli");
+        let mut old = profile(&fixture, "original");
+        old.runtime_root = fixture.0.join("custom-runtime");
+        old.workspace_root = fixture.0.join("custom-workspaces");
+        fixture.write("cli/storage.json", &serde_json::to_vec(&old).unwrap());
+        let load = || desktop::update_cli(&runtime, &dir, || panic!(), |_| Ok(()));
+        assert_eq!(load().unwrap(), old);
+        let conflicting = serde_json::to_vec(&profile(&fixture, "other")).unwrap();
+        fixture.write("cli/storage.json", &conflicting);
+        assert!(load().is_err());
+        assert_eq!(fs::read(dir.join("storage.json")).unwrap(), conflicting);
+        let saved: Value = serde_json::from_str(&bootstrap::read(&runtime).unwrap().unwrap()).unwrap();
+        assert_eq!(saved["runtimeRoot"], json!(old.runtime_root));
+        assert_eq!(saved["workspaceRoot"], json!(old.workspace_root));
+    }
+}

@@ -264,6 +264,17 @@ impl NativeRescueSession {
             return bootstrap::recover(&self.default_runtime, roots.clone(), id, true);
         }
         let selection = bootstrap::rescue_selection(&self.default_runtime, id)?;
+        if operation == "diagnosticLogs" {
+            use operit_host_api::RuntimeStorageLayout::{OPERIT_LOG_PATH, RUNTIME_CLIENT_LOG_PATH};
+            let mut logs = json!({});
+            for (key, path) in [("core", OPERIT_LOG_PATH), ("client", RUNTIME_CLIENT_LOG_PATH)] {
+                match diagnostic_tail(&selection.runtime, path) {
+                    Ok(contents) => logs[key] = Value::String(contents),
+                    Err(error) => logs[format!("{key}Error")] = Value::String(error),
+                }
+            }
+            return Ok(logs);
+        }
         if matches!(operation, "listRescuePlugins" | "setRescuePlugin") {
             if commit_pending { return Err("Plugin management requires an idle maintenance session".into()); }
             return bootstrap::plugins_at(selection.runtime, selection.workspace, &request);
@@ -1055,11 +1066,14 @@ impl RescueHost for NativeRescueHost {
                 let config = self.staged_path(id, "cli-config/storage.json")?;
                 if config.is_file() {
                     let mut value: Value = serde_json::from_slice(&fs::read(&config).map_err(text)?).map_err(text)?;
-                    value["runtimeRoot"] = json!(self.roots["runtime"]);
-                    value["workspaceRoot"] = json!(self.roots["workspaces"]);
-                    let mut file = OpenOptions::new().write(true).truncate(true).open(config).map_err(text)?;
-                    file.write_all(&serde_json::to_vec(&value).map_err(text)?).map_err(text)?;
-                    file.sync_all().map_err(text)?;
+                    // Only legacy full profiles contain roots. A CLI selection owns no paths.
+                    if value.get("identities").is_some() {
+                        value["runtimeRoot"] = json!(self.roots["runtime"]);
+                        value["workspaceRoot"] = json!(self.roots["workspaces"]);
+                        let mut file = OpenOptions::new().write(true).truncate(true).open(config).map_err(text)?;
+                        file.write_all(&serde_json::to_vec(&value).map_err(text)?).map_err(text)?;
+                        file.sync_all().map_err(text)?;
+                    }
                 }
             }
         }
@@ -1290,6 +1304,23 @@ fn apply_node_mode(path: &Path, mode: Option<u32>) -> Result<(), String> {
 /// Keeps inherited private destination ACLs when importing portable native metadata.
 #[cfg(windows)]
 fn apply_node_mode(_path: &Path, _mode: Option<u32>) -> Result<(), String> { Ok(()) }
+
+/// Reads only the newest MiB of a fixed identity log without opening Core or its database.
+fn diagnostic_tail(runtime: &Path, logical: &str) -> Result<String, String> {
+    const LIMIT: u64 = 1024 * 1024;
+    let path = checked_descendant(runtime, logical.strip_prefix("runtime/").ok_or("Invalid log path")?)?;
+    let metadata = fs::symlink_metadata(&path).map_err(|error| error.kind().to_string())?;
+    if !metadata.is_file() { return Err("Expected a regular log file".into()); }
+    let mut file = File::open(path).map_err(text)?;
+    let start = metadata.len().saturating_sub(LIMIT);
+    file.seek(SeekFrom::Start(start)).map_err(text)?;
+    let mut bytes = Vec::new();
+    file.take(LIMIT).read_to_end(&mut bytes).map_err(text)?;
+    let mut output = String::new();
+    if start > 0 { output.push_str("[Earlier log entries omitted]\n"); }
+    output.push_str(&String::from_utf8_lossy(&bytes));
+    Ok(output)
+}
 
 /// Resolves a normalized descendant and rejects existing symbolic-link components.
 fn checked_descendant(root: &Path, relative: &str) -> Result<PathBuf, String> {
