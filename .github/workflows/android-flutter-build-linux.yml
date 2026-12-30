@@ -155,7 +155,7 @@ jobs:
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN_VERSION }}
-          targets: aarch64-linux-android
+          targets: aarch64-linux-android, wasm32-unknown-unknown
 
       - name: Cache Rust builds
         uses: Swatinem/rust-cache@v2
